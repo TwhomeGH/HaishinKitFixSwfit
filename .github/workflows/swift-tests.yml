@@ -32,6 +32,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
+      - name: Authenticate SwiftPM GitHub dependencies
+        uses: ./.github/actions/swiftpm-auth
+        with:
+          token: ${{ github.token }}
+
       # 第一個 Apple job 下載 binaryTarget 並存入快取；後續 job 只還原，
       # 避免每個 job 都重抓約 101 MB。
       - name: Cache SwiftPM artifacts and repositories
@@ -40,10 +45,11 @@ jobs:
           path: |
             .build/artifacts
             .build/repositories
+            .build/SourcePackages
             ~/Library/Caches/org.swift.swiftpm
-          key: swiftpm-v2-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
+          key: swiftpm-v3-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
           restore-keys: |
-            swiftpm-v2-${{ runner.os }}-
+            swiftpm-v3-${{ runner.os }}-
 
       - name: Build RTMPHaishinKit for macOS
         shell: bash
@@ -133,19 +139,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      # SwiftPM 依賴（含 swift-docc-plugin）用匿名 git clone；GitHub 對 hosted
-      # runner 的匿名請求可能要求登入。只覆寫 swiftlang 文件相依，避免影響
-      # HaishinKit 的 binary artifact URL。
+      # SwiftPM 依賴與 binaryTarget 需要 GitHub 認證；快取命中時仍保留，
+      # 讓冷啟動或 key 變更時不會因匿名 clone 失敗。
       - name: Authenticate SwiftPM GitHub dependencies
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          git config --global url."https://x-access-token:${GH_TOKEN}@github.com/swiftlang/".insteadOf "https://github.com/swiftlang/"
-          # binaryTarget 下載走 URLSession；提供 netrc，讓 GitHub 可以辨識本次
-          # workflow 而不是匿名 CDN 請求。
-          printf 'machine github.com login x-access-token password %s\n' "${GH_TOKEN}" > "${HOME}/.netrc"
-          chmod 600 "${HOME}/.netrc"
+        uses: ./.github/actions/swiftpm-auth
+        with:
+          token: ${{ github.token }}
 
       # binaryTarget 約 101 MB；快取成功下載的 artifacts，避免每次重抓。
       - name: Cache SwiftPM artifacts and repositories
@@ -154,10 +153,11 @@ jobs:
           path: |
             .build/artifacts
             .build/repositories
+            .build/SourcePackages
             ~/Library/Caches/org.swift.swiftpm
-          key: swiftpm-v2-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
+          key: swiftpm-v3-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
           restore-keys: |
-            swiftpm-v2-${{ runner.os }}-
+            swiftpm-v3-${{ runner.os }}-
 
       - name: Print toolchain
         run: |
@@ -262,16 +262,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
+      - name: Authenticate SwiftPM GitHub dependencies
+        uses: ./.github/actions/swiftpm-auth
+        with:
+          token: ${{ github.token }}
+
       - name: Cache SwiftPM artifacts and repositories
         uses: actions/cache@v4
         with:
           path: |
             .build/artifacts
             .build/repositories
+            .build/SourcePackages
             ~/Library/Caches/org.swift.swiftpm
-          key: swiftpm-v2-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
+          key: swiftpm-v3-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
           restore-keys: |
-            swiftpm-v2-${{ runner.os }}-
+            swiftpm-v3-${{ runner.os }}-
 
       - name: Print toolchain
         run: |
@@ -424,16 +430,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
+      - name: Authenticate SwiftPM GitHub dependencies
+        uses: ./.github/actions/swiftpm-auth
+        with:
+          token: ${{ github.token }}
+
       - name: Cache SwiftPM artifacts and repositories
         uses: actions/cache@v4
         with:
           path: |
             .build/artifacts
             .build/repositories
+            .build/SourcePackages
             ~/Library/Caches/org.swift.swiftpm
-          key: swiftpm-v2-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
+          key: swiftpm-v3-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
           restore-keys: |
-            swiftpm-v2-${{ runner.os }}-
+            swiftpm-v3-${{ runner.os }}-
 
       - name: Print toolchain
         run: |
@@ -584,16 +596,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
+      - name: Authenticate SwiftPM GitHub dependencies
+        uses: ./.github/actions/swiftpm-auth
+        with:
+          token: ${{ github.token }}
+
       - name: Cache SwiftPM artifacts and repositories
         uses: actions/cache@v4
         with:
           path: |
             .build/artifacts
             .build/repositories
+            .build/SourcePackages
             ~/Library/Caches/org.swift.swiftpm
-          key: swiftpm-v2-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
+          key: swiftpm-v3-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
           restore-keys: |
-            swiftpm-v2-${{ runner.os }}-
+            swiftpm-v3-${{ runner.os }}-
 
       - name: Print toolchain
         run: |
@@ -634,6 +652,7 @@ jobs:
           logger_info "Running ${test_target} with ${scheme} on macOS"
           xcodebuild test \
             -scheme "${scheme}" \
+            -clonedSourcePackagesDirPath .build/SourcePackages \
             -destination "${destination}" \
             -only-testing:"${test_target}" \
             -resultBundlePath "${result_dir}/HaishinKitMacOSTests.xcresult" \
@@ -750,16 +769,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
+      - name: Authenticate SwiftPM GitHub dependencies
+        uses: ./.github/actions/swiftpm-auth
+        with:
+          token: ${{ github.token }}
+
       - name: Cache SwiftPM artifacts and repositories
         uses: actions/cache@v4
         with:
           path: |
             .build/artifacts
             .build/repositories
+            .build/SourcePackages
             ~/Library/Caches/org.swift.swiftpm
-          key: swiftpm-v2-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
+          key: swiftpm-v3-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
           restore-keys: |
-            swiftpm-v2-${{ runner.os }}-
+            swiftpm-v3-${{ runner.os }}-
 
       - name: Print toolchain
         run: |
@@ -802,6 +827,7 @@ jobs:
           echo "[info] Running ${test_filter} under Thread Sanitizer on ${destination}"
           xcodebuild test \
             -scheme "${scheme}" \
+            -clonedSourcePackagesDirPath .build/SourcePackages \
             -destination "${destination}" \
             -only-testing:"${test_filter}" \
             -enableThreadSanitizer YES \

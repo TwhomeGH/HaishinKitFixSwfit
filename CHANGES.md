@@ -1,5 +1,12 @@
 # HaishinKitFixSwfit — 改動說明
 
+## 2026.11.29 CI：SwiftPM 認證與 xcodebuild SourcePackages 快取（GMT+8）
+
+- 根因：iOS jobs 使用 `xcodebuild -derivedDataPath .build/ios-derived-<UUID>`，SwiftPM 會把 swift-docc-plugin／swift-docc-symbolkit clone 到該 DerivedData 的 `SourcePackages`；原本只快取 `.build/artifacts`、`.build/repositories` 與全域 cache，沒有包含這個路徑。
+- 同時只有 `rtc-tests` 設定了 GitHub token／netrc；`rtmp-tests`、`haishinKit-tests`、macOS 與 TSan 在 cache miss 時只能匿名 clone，於是出現 `could not read Username for 'https://github.com'`，後面的 `libsrt binaryTarget could not be mapped` 只是套件解析失敗的連鎖訊息。
+- 修正：新增 composite action `.github/actions/swiftpm-auth`，所有 Apple jobs 共用；xcodebuild 加 `-clonedSourcePackagesDirPath .build/SourcePackages`，快取該目錄並把 key 升為 `swiftpm-v3-*`。
+- 驗證待本次 push 後的 Swift Tests；這不是套件版本或 binaryTarget 本身損壞。
+
 ## 2026.11.29 修正關鍵影格重複請求（GMT+8）
 
 **問題**：`VideoEncoderOutputState.shouldForceKeyFrame` 在等待 keyframe 確認前，對每一顆輸入 frame 都回傳 true；`VideoCodec` 因此對 VT 佇列中的連續 frame 都送 `ForceKeyFrame`。當 callback 落後 2–3 幀時，每個 GOP 邊界會產生 2–3 個連續 IDR（實測 16–17ms 間隔），第一個邊界只有一個是 callback 尚未堆積。20 秒內 31 個關鍵影格正好是 `1 個初始 + 10 個邊界 × 3`，不是 VT 內建 interval 的單一 IDR。

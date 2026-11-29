@@ -157,6 +157,7 @@ def main():
                     continue
                 raise StageFailure("bootstatus", code)
             common = ["-scheme", "HaishinKit-Package", "-derivedDataPath", str(derived_data),
+                      "-clonedSourcePackagesDirPath", str(Path.cwd() / ".build" / "SourcePackages"),
                       "-destination", f"platform=iOS Simulator,id={udid}",
                       "-destination-timeout", "60", "-parallel-testing-enabled", "NO",
                       f"-only-testing:{args.target}"]

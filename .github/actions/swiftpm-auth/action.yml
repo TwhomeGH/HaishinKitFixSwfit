@@ -1,0 +1,22 @@
+name: Authenticate SwiftPM GitHub dependencies
+description: Authenticate GitHub git clones and binaryTarget downloads for the job without changing non-GitHub artifact URLs.
+
+inputs:
+  token:
+    description: GitHub token used only for the duration of this job.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Configure GitHub authentication
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        # Only rewrite swiftlang/* clones. The binaryTarget artifacts are
+        # downloaded by URLSession, so use netrc for those instead of a global
+        # git URL rewrite that would also affect unrelated repositories.
+        git config --global url."https://x-access-token:${GH_TOKEN}@github.com/swiftlang/".insteadOf "https://github.com/swiftlang/"
+        printf 'machine github.com login x-access-token password %s\n' "${GH_TOKEN}" > "${HOME}/.netrc"
+        chmod 600 "${HOME}/.netrc"
