@@ -13,7 +13,9 @@
 
 **修正**：新增 `pendingKeyFrameRequestSeconds`；同一 keyframe 請求未確認前只送一次，成功 callback 或失敗／丟幀／yield 失敗才清除。若 0.5 秒內仍沒有回呼，才允許重試一次，避免硬體忽略請求時卡住。測試 `oneRequestPerGopBoundary` 覆蓋連續 frame 不重送。
 
-**注意**：這只修手動 `ForceKeyFrame` 的重複；若量測仍看到每個邊界 2 個 IDR，下一個要處理的是 VT 內建 `MaxKeyFrameIntervalDuration`／`MaxKeyFrameInterval` 與手動週期請求的重疊。
+**後續（2026.11.29）**：實測仍為每邊界 2 顆 IDR，代表上述修正只解決「同一手動請求重送」；剩下的是 VT 內建 `MaxKeyFrameIntervalDuration`／`MaxKeyFrameInterval` 與手動週期請求重疊。週期性手動請求改為 `interval + 0.5s` 的 fallback，讓 VT 先交回 keyframe；啟動／GOP 斷點後仍立即請求。
+
+**注意**：這只修手動 `ForceKeyFrame` 的重複；若是 VT 內建 interval 與手動請求重疊，則由上面的 fallback 寬限處理。
 
 ## 2026.11.24 10:30 CI：SwiftPM 依賴單次下載與全域快取
 

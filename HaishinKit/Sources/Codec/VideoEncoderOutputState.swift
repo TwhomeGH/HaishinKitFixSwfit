@@ -47,6 +47,12 @@ final class VideoEncoderOutputState: @unchecked Sendable {
     private var pendingKeyFrameRequestSeconds: Double?
     /// 等待過久仍沒有 keyframe 回呼時，允許重新請求；不是每個 frame 都重送。
     private let keyFrameRequestRetrySeconds = 0.5
+    /// 週期性 keyframe 的「手動請求」要晚於設定間隔才觸發。
+    /// VideoToolbox 自己會依 `MaxKeyFrameIntervalDuration` 產生 keyframe；若我們
+    /// 在同一秒也呼叫 `forceKeyFrame`，callback 尚未更新 `lastKeyFrameSeconds`，
+    /// 就會在同一個邊界多打一顆 IDR。保留這段寬限，讓 VT 先交回影格；只有 VT
+    /// 真的漏掉時，手動請求才作為 fallback。
+    private let keyFrameFallbackGraceSeconds = 0.5
     /// encode 非同步失敗碼。一旦寫入就持續失敗，直到 owner 換掉 session 為止。
     private var failure: Int32?
 
@@ -94,6 +100,8 @@ final class VideoEncoderOutputState: @unchecked Sendable {
 
     /// 是否該對這顆 frame 下 `forceKeyFrame`。工作階段一開始（或 GOP 斷點後）
     /// 必為 true；之後只有距上次「已確認」keyframe 超過 `interval` 才再要求。
+    /// 週期性請求另外加上 fallback 寬限，避免和 VT 內建 interval 在同一個邊界
+    /// 各產生一顆 IDR。
     /// `interval <= 0`（停用週期 keyframe）時仍會要求啟動時的第一顆。
     func shouldForceKeyFrame(at seconds: Double, interval: Double) -> Bool {
         lock.lock()
@@ -122,7 +130,7 @@ final class VideoEncoderOutputState: @unchecked Sendable {
             return true
         }
         guard interval > 0, let lastKeyFrameSeconds else { return false }
-        guard seconds - lastKeyFrameSeconds >= interval else { return false }
+        guard seconds - lastKeyFrameSeconds >= interval + keyFrameFallbackGraceSeconds else { return false }
         pendingKeyFrameRequestSeconds = seconds
         return true
     }

@@ -18,8 +18,9 @@ import Testing
         state.deliver(isKeyFrame: true, seconds: 1.2) { delivered += 1; return true }
         #expect(delivered == 1)
         #expect(!state.shouldForceKeyFrame(at: 2, interval: 2))
-        #expect(state.shouldForceKeyFrame(at: 3.2, interval: 2))
-        #expect(!state.shouldForceKeyFrame(at: 3.3, interval: 2))
+        #expect(!state.shouldForceKeyFrame(at: 3.2, interval: 2))
+        #expect(state.shouldForceKeyFrame(at: 3.7, interval: 2))
+        #expect(!state.shouldForceKeyFrame(at: 3.8, interval: 2))
     }
 
     /// 2 個 callback 週期內只產生一次請求；確認成功後才允許下一個週期。
@@ -30,8 +31,23 @@ import Testing
         #expect(!state.shouldForceKeyFrame(at: 0.033, interval: 2))
         state.deliver(isKeyFrame: true, seconds: 0.02) { true }
         #expect(!state.shouldForceKeyFrame(at: 2.0, interval: 2))
-        #expect(state.shouldForceKeyFrame(at: 2.02, interval: 2))
-        #expect(!state.shouldForceKeyFrame(at: 2.036, interval: 2))
+        #expect(!state.shouldForceKeyFrame(at: 2.02, interval: 2))
+        #expect(!state.shouldForceKeyFrame(at: 2.5, interval: 2))
+        #expect(state.shouldForceKeyFrame(at: 2.52, interval: 2))
+        #expect(!state.shouldForceKeyFrame(at: 2.536, interval: 2))
+    }
+
+    /// VT 內建 interval 是主要節奏；手動請求只在超過 interval + 寬限後作為 fallback。
+    @Test func manualRequestIsFallbackAfterVTGrace() {
+        let state = VideoEncoderOutputState()
+        #expect(state.shouldForceKeyFrame(at: 0, interval: 2))
+        state.deliver(isKeyFrame: true, seconds: 0.02) { true }
+        // VT 在 2.0 秒自己交回 keyframe，手動請求不應在同一個邊界再打一顆。
+        state.deliver(isKeyFrame: true, seconds: 2.0) { true }
+        #expect(!state.shouldForceKeyFrame(at: 2.5, interval: 2))
+        #expect(!state.shouldForceKeyFrame(at: 3.0, interval: 2))
+        // 若 VT 到 4.5 秒仍沒有回呼，才由手動請求補上。
+        #expect(state.shouldForceKeyFrame(at: 4.52, interval: 2))
     }
 
     /// yield 失敗（佇列滿）或之後 dropped() 都必須重新等 keyframe，
