@@ -7,11 +7,11 @@ import Testing
 ///   舊 session 的 callback 不得污染新 session」。
 @Suite struct VideoEncoderOutputStateTests {
     /// 要求 keyframe 後，要等到「被接受的 keyframe」才解除等待；
-    /// 期間非 keyframe 一律不交付。
+    /// 但同一請求未確認前，不能對後續每顆 frame 重送 ForceKeyFrame。
     @Test func requestIsNotConfirmation() {
         let state = VideoEncoderOutputState()
         #expect(state.shouldForceKeyFrame(at: 1, interval: 2))
-        #expect(state.shouldForceKeyFrame(at: 1.1, interval: 2))
+        #expect(!state.shouldForceKeyFrame(at: 1.1, interval: 2))
         var delivered = 0
         state.deliver(isKeyFrame: false, seconds: 1.1) { delivered += 1; return true }
         #expect(delivered == 0)
@@ -19,6 +19,19 @@ import Testing
         #expect(delivered == 1)
         #expect(!state.shouldForceKeyFrame(at: 2, interval: 2))
         #expect(state.shouldForceKeyFrame(at: 3.2, interval: 2))
+        #expect(!state.shouldForceKeyFrame(at: 3.3, interval: 2))
+    }
+
+    /// 2 個 callback 週期內只產生一次請求；確認成功後才允許下一個週期。
+    @Test func oneRequestPerGopBoundary() {
+        let state = VideoEncoderOutputState()
+        #expect(state.shouldForceKeyFrame(at: 0, interval: 2))
+        #expect(!state.shouldForceKeyFrame(at: 0.016, interval: 2))
+        #expect(!state.shouldForceKeyFrame(at: 0.033, interval: 2))
+        state.deliver(isKeyFrame: true, seconds: 0.02) { true }
+        #expect(!state.shouldForceKeyFrame(at: 2.0, interval: 2))
+        #expect(state.shouldForceKeyFrame(at: 2.02, interval: 2))
+        #expect(!state.shouldForceKeyFrame(at: 2.036, interval: 2))
     }
 
     /// yield 失敗（佇列滿）或之後 dropped() 都必須重新等 keyframe，

@@ -1,5 +1,13 @@
 # HaishinKitFixSwfit — 改動說明
 
+## 2026.11.29 修正關鍵影格重複請求（GMT+8）
+
+**問題**：`VideoEncoderOutputState.shouldForceKeyFrame` 在等待 keyframe 確認前，對每一顆輸入 frame 都回傳 true；`VideoCodec` 因此對 VT 佇列中的連續 frame 都送 `ForceKeyFrame`。當 callback 落後 2–3 幀時，每個 GOP 邊界會產生 2–3 個連續 IDR（實測 16–17ms 間隔），第一個邊界只有一個是 callback 尚未堆積。20 秒內 31 個關鍵影格正好是 `1 個初始 + 10 個邊界 × 3`，不是 VT 內建 interval 的單一 IDR。
+
+**修正**：新增 `pendingKeyFrameRequestSeconds`；同一 keyframe 請求未確認前只送一次，成功 callback 或失敗／丟幀／yield 失敗才清除。若 0.5 秒內仍沒有回呼，才允許重試一次，避免硬體忽略請求時卡住。測試 `oneRequestPerGopBoundary` 覆蓋連續 frame 不重送。
+
+**注意**：這只修手動 `ForceKeyFrame` 的重複；若量測仍看到每個邊界 2 個 IDR，下一個要處理的是 VT 內建 `MaxKeyFrameIntervalDuration`／`MaxKeyFrameInterval` 與手動週期請求的重疊。
+
 ## 2026.11.24 10:30 CI：SwiftPM 依賴單次下載與全域快取
 
 - `macos-build` 成為唯一下載點：先解析依賴，再把 `.build/artifacts`、`.build/repositories` 與 SwiftPM 全域快取 `~/Library/Caches/org.swift.swiftpm` 存入 Actions cache。

@@ -43,6 +43,10 @@ final class VideoEncoderOutputState: @unchecked Sendable {
     private var lastKeyFrameSeconds: Double?
     /// 最後一次觀察到的輸入 PTS（秒）；用於偵測來源時間軸重建。
     private var lastObservedSeconds: Double?
+    /// 尚未被確認的 keyframe 請求 PTS；避免同一邊界連續送出多個 ForceKeyFrame。
+    private var pendingKeyFrameRequestSeconds: Double?
+    /// 等待過久仍沒有 keyframe 回呼時，允許重新請求；不是每個 frame 都重送。
+    private let keyFrameRequestRetrySeconds = 0.5
     /// encode 非同步失敗碼。一旦寫入就持續失敗，直到 owner 換掉 session 為止。
     private var failure: Int32?
 
@@ -51,6 +55,7 @@ final class VideoEncoderOutputState: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         active = false
+        pendingKeyFrameRequestSeconds = nil
         diagnostics.clearEncoderTiming(session: timingSession)
     }
 
@@ -65,6 +70,7 @@ final class VideoEncoderOutputState: @unchecked Sendable {
         diagnostics.record(.encoderFailure, errorCode: status)
         failure = status
         waitingForKeyFrame = true
+        pendingKeyFrameRequestSeconds = nil
         return firstFailure
     }
 
@@ -83,6 +89,7 @@ final class VideoEncoderOutputState: @unchecked Sendable {
         guard active else { return }
         diagnostics.record(.encoderDropped)
         waitingForKeyFrame = true
+        pendingKeyFrameRequestSeconds = nil
     }
 
     /// 是否該對這顆 frame 下 `forceKeyFrame`。工作階段一開始（或 GOP 斷點後）
@@ -97,12 +104,27 @@ final class VideoEncoderOutputState: @unchecked Sendable {
             // 一顆 sync frame，避免 keyframe cadence 卡在錯誤的時間軸。
             waitingForKeyFrame = true
             lastKeyFrameSeconds = nil
+            pendingKeyFrameRequestSeconds = nil
             diagnostics.record(.encoderPTSReset)
         }
         lastObservedSeconds = seconds
-        if waitingForKeyFrame { return true }
+        // ForceKeyFrame 是逐幀屬性；如果上一顆請求還沒被 callback 確認，
+        // 不能對後續每一顆 frame 再送一次。否則 VT 佇列內 2–3 顆 frame
+        // 都會變成 IDR，正好形成每邊界 16ms 間隔的多個關鍵影格。
+        if let requested = pendingKeyFrameRequestSeconds {
+            guard seconds - requested >= keyFrameRequestRetrySeconds else {
+                return false
+            }
+            // 超過重試窗口仍沒有回呼（例如請求未被硬體接受），才允許重送一次。
+        }
+        if waitingForKeyFrame {
+            pendingKeyFrameRequestSeconds = seconds
+            return true
+        }
         guard interval > 0, let lastKeyFrameSeconds else { return false }
-        return seconds - lastKeyFrameSeconds >= interval
+        guard seconds - lastKeyFrameSeconds >= interval else { return false }
+        pendingKeyFrameRequestSeconds = seconds
+        return true
     }
 
     /// 把一個 VT 輸出交給 consumer。只有當此 state 仍 active、沒有失敗、且
@@ -120,6 +142,7 @@ final class VideoEncoderOutputState: @unchecked Sendable {
         guard yield() else {
             diagnostics.record(.encoderYieldRejected)
             waitingForKeyFrame = true
+            pendingKeyFrameRequestSeconds = nil
             return
         }
         diagnostics.record(.encoderDelivered)
@@ -127,6 +150,7 @@ final class VideoEncoderOutputState: @unchecked Sendable {
             diagnostics.record(.encoderKeyFrame)
             lastKeyFrameSeconds = seconds
             waitingForKeyFrame = false
+            pendingKeyFrameRequestSeconds = nil
         }
     }
 }
