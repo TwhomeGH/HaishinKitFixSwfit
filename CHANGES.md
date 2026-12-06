@@ -1,5 +1,10 @@
 # HaishinKitFixSwfit — 改動說明
 
+## 2026.12.07 04:35 修正音訊診斷計時器協定型別（GMT+8）
+
+- workAuditTimer 改為 `(any DispatchSourceTimer)?`，符合 ExistentialAny 設定，處理 CI 的協定型別警告；不改計時器生命週期或診斷行為。
+- 本機 Swift 語法與差異檢查通過；Apple SDK 編譯結果待 CI。
+
 ## 2026.12.07 04:31 sync2 音訊工作診斷（GMT+8）
 
 - 新增 AudioWorkAudit：在音訊 queue 之外每秒取樣，正常 30 秒摘要，首次等待／執行超過 1 秒或渲染無進展於下一 tick 回報；系統暫停時 timer 亦不保證執行，wall-clock 間隔不是阻塞定論。

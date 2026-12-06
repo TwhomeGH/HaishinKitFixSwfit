@@ -10,7 +10,7 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
     // AudioUnitRender 不再佔用 MediaMixer actor，video 與 audio 在 actor 上
     // 互不阻塞（治本：消除「audio convert 霸佔 actor → video 卡頓」的耦合）。
     private let workAudit = AudioWorkAudit()
-    private var workAuditTimer: DispatchSourceTimer?
+    private var workAuditTimer: (any DispatchSourceTimer)?
 
     private let queue = DispatchQueue(label: "com.haishinkit.HaishinKit.AudioMixerByMultiTrack")
 
