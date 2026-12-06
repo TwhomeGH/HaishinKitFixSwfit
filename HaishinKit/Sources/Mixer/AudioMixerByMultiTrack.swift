@@ -9,6 +9,9 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
     // 都排到這裡執行，MediaMixer actor 的 append 立即返回。convert 迴圈與
     // AudioUnitRender 不再佔用 MediaMixer actor，video 與 audio 在 actor 上
     // 互不阻塞（治本：消除「audio convert 霸佔 actor → video 卡頓」的耦合）。
+    private let workAudit = AudioWorkAudit()
+    private var workAuditTimer: DispatchSourceTimer?
+
     private let queue = DispatchQueue(label: "com.haishinkit.HaishinKit.AudioMixerByMultiTrack")
 
     weak var delegate: (any AudioMixerDelegate)?
@@ -27,9 +30,12 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
             lock.lock()
             let oldValue = _settings
             _settings = newValue
+            let generation = workAudit.requestSettings(Self.auditSettings(newValue))
             lock.unlock()
             queue.async { [weak self] in
-                self?.applySettings(newValue, previous: oldValue)
+                guard let self else { return }
+                self.applySettings(newValue, previous: oldValue)
+                self.workAudit.appliedSettings(Self.auditSettings(newValue), generation: generation)
             }
         }
     }
@@ -39,7 +45,12 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
         return tracks.compactMapValues { $0.inputFormat }
     }
 
-    /// 套用新的 mixer settings（必須在 queue 上執行，因為會重建 outputFormat）。
+    /// 純設定摘要，不宣稱 AEC 在目前音訊路由已實際啟用。
+    private static func auditSettings(_ settings: AudioMixerSettings) -> String {
+        "mainTrack=\(settings.mainTrack),outputFormatTrack=\(settings.resolvedOutputFormatTrack),aec=\(settings.isEchoCancellationEnabled),reference=\(settings.echoCancellationReferenceTrack)"
+    }
+
+    /// 在音訊 queue 套用設定並重建需要更新的格式。
     private func applySettings(_ newValue: AudioMixerSettings, previous: AudioMixerSettings) {
         if newValue.isEchoCancellationEnabled != previous.isEchoCancellationEnabled
             || newValue.echoCancellationReferenceTrack != previous.echoCancellationReferenceTrack {
@@ -159,9 +170,19 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
 
     init(routeObserver: any AudioEchoRouteObserving = PlatformAudioEchoRouteObserver()) {
         self.routeObserver = routeObserver
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "com.haishinkit.audio.audit", qos: .utility))
+        timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(200))
+        let audit = workAudit
+        timer.setEventHandler {
+            if let report = audit.report() { logger.info("[AudioWorkAudit] \(report)") }
+        }
+        workAuditTimer = timer
+        timer.activate()
     }
 
     deinit {
+        workAuditTimer?.cancel()
+        if let report = workAudit.report(force: true) { logger.info("[AudioWorkAudit] lifecycle=release \(report)") }
         routeObserver.stop()
         if let mixerNode = mixerNode {
             AudioOutputUnitStop(mixerNode.audioUnit)
@@ -172,8 +193,11 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
     }
 
     func append(_ track: UInt8, buffer: CMSampleBuffer) {
+        let ticket = workAudit.enqueue(duration: buffer.duration.seconds)
         queue.async { [weak self] in
             guard let self else { return }
+            self.workAudit.begin(ticket)
+            defer { self.workAudit.finish() }
             if self._settings.resolvedOutputFormatTrack == track {
                 self.inSourceFormat = buffer.formatDescription
             }
@@ -183,8 +207,11 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
     }
 
     func append(_ track: UInt8, buffer: AVAudioPCMBuffer, when: AVAudioTime) {
+        let ticket = workAudit.enqueue(duration: Double(buffer.frameLength) / buffer.format.sampleRate)
         queue.async { [weak self] in
             guard let self else { return }
+            self.workAudit.begin(ticket)
+            defer { self.workAudit.finish() }
             if self._settings.resolvedOutputFormatTrack == track {
                 self.inSourceFormat = buffer.format.formatDescription
             }
@@ -350,6 +377,9 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
         guard let outputNode else {
             return
         }
+        let before = sampleTime
+        var renderFailure: String?
+        defer { workAudit.rendered(failed: renderFailure != nil, progressed: sampleTime > before, error: renderFailure) }
         do {
             let buffer = try outputNode.render(numberOfFrames: numberOfFrames, sampleTime: sampleTime)
             mixerOutputFrames += 1
@@ -362,6 +392,7 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
                 sampleTime += Int64(numberOfFrames)
             }
         } catch {
+            renderFailure = String(describing: error)
             lastError = "render: \(error)"
             delegate?.audioMixer(self, errorOccurred: .failedToMix(error: error))
         }
@@ -440,6 +471,7 @@ extension AudioMixerByMultiTrack: AudioMixerTrackDelegate {
         lastOutputPosition[track.id] = when.sampleTime + Int64(audioPCMBuffer.frameLength)
         let now = ProcessInfo.processInfo.systemUptime
         lastOutputUptime[track.id] = now
+        let previousClockTrack = activeClockTrack
         let configuredMain = settings.mainTrack
         let mainIsActive = isTrackActive(configuredMain, now: now)
         let clockTrackChanged: Bool
@@ -473,6 +505,8 @@ extension AudioMixerByMultiTrack: AudioMixerTrackDelegate {
             abs(when.sampleTime - $0) > jumpThreshold
         } ?? false
         if clockTrackChanged || (track.id == clockTrack && timestampJumped) {
+            workAudit.clockChanged(from: previousClockTrack, to: clockTrack,
+                delta: when.sampleTime - sampleTime, reason: clockTrackChanged ? "ownerChanged" : "sourceJump")
             sampleTime = when.sampleTime
             anchor = when
         }
@@ -513,10 +547,12 @@ extension AudioMixerByMultiTrack: AudioMixerTrackDelegate {
         }
         guard endPosition > sampleTime else {
             // 此幀位置已被其他軌渲染過；仍要記錄被略過的量，避免靜默丟棄。
+            workAudit.skipped()
             advanceSkippedBlocks += 1
             advanceSkippedFrames += Int(min(max(0, sampleTime - endPosition), Int64(Int.max)))
             return
         }
+        workAudit.catchup(frames: endPosition - sampleTime)
         while sampleTime < endPosition {
             let frames = AVAudioFrameCount(min(Int64(kAudioMixerTrack_frameCapacity), endPosition - sampleTime))
             mix(numberOfFrames: frames)

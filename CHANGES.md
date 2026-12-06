@@ -1,5 +1,13 @@
 # HaishinKitFixSwfit — 改動說明
 
+## 2026.12.07 04:31 sync2 音訊工作診斷（GMT+8）
+
+- 新增 AudioWorkAudit：在音訊 queue 之外每秒取樣，正常 30 秒摘要，首次等待／執行超過 1 秒或渲染無進展於下一 tick 回報；系統暫停時 timer 亦不保證執行，wall-clock 間隔不是阻塞定論。
+- 記錄待處理工作數、來源音訊時長、峰值、等待／處理耗時、渲染失敗與無進展、補幀峰值、時鐘切換前後軌道及播放頭差、略過區塊與設定要求／套用世代。設定套用表示 applySettings 返回，不保證底層 AudioUnit 每項設定成功。
+- 時間追蹤最多 512 筆且不持有 buffer；超出顯示 trackingMisses，trackedOldestWait 只是已追蹤等待下界，unknownDuration 明示無法計算的音訊時長。每個 mixer 有獨立識別碼，計數為該物件生命週期累計。
+- 不修改 AEC、對齊、丟幀或原有 render 重試策略；已知無進展迴圈風險本批僅觀測。
+- 新增 Swift Testing 回歸案例；純 Foundation Swift 6 型別檢查與可執行回歸通過（卡住觀測、限頻、追蹤上限、設定世代、渲染錯誤）。Apple SDK 整合與實機待 CI；尚未產出 sync2 IPA。
+
 ## 2026.11.29 CI：SwiftPM 認證與 xcodebuild SourcePackages 快取（GMT+8）
 
 - 根因：iOS jobs 使用 `xcodebuild -derivedDataPath .build/ios-derived-<UUID>`，SwiftPM 會把 swift-docc-plugin／swift-docc-symbolkit clone 到該 DerivedData 的 `SourcePackages`；原本只快取 `.build/artifacts`、`.build/repositories` 與全域 cache，沒有包含這個路徑。
