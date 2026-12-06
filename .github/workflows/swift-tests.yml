@@ -30,7 +30,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Authenticate SwiftPM GitHub dependencies
         uses: ./.github/actions/swiftpm-auth
@@ -40,7 +40,7 @@ jobs:
       # 第一個 Apple job 下載 binaryTarget 並存入快取；後續 job 只還原，
       # 避免每個 job 都重抓約 101 MB。
       - name: Cache SwiftPM artifacts and repositories
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             .build/artifacts
@@ -96,7 +96,7 @@ jobs:
 
       - name: Upload macOS build log
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: rtmp-macos-build-log
           path: |
@@ -113,7 +113,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Ensure python3
         shell: bash
@@ -137,7 +137,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       # SwiftPM 依賴與 binaryTarget 需要 GitHub 認證；快取命中時仍保留，
       # 讓冷啟動或 key 變更時不會因匿名 clone 失敗。
@@ -148,7 +148,7 @@ jobs:
 
       # binaryTarget 約 101 MB；快取成功下載的 artifacts，避免每次重抓。
       - name: Cache SwiftPM artifacts and repositories
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             .build/artifacts
@@ -246,7 +246,7 @@ jobs:
 
       - name: Upload RTCHaishinKit logs
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: rtc-test-logs
           path: .build/rtc-test-results
@@ -260,7 +260,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Authenticate SwiftPM GitHub dependencies
         uses: ./.github/actions/swiftpm-auth
@@ -268,7 +268,7 @@ jobs:
           token: ${{ github.token }}
 
       - name: Cache SwiftPM artifacts and repositories
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             .build/artifacts
@@ -412,7 +412,7 @@ jobs:
 
       - name: Upload test log
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: rtmp-swift-test-logs
           path: .build/test-results
@@ -428,7 +428,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Authenticate SwiftPM GitHub dependencies
         uses: ./.github/actions/swiftpm-auth
@@ -436,7 +436,7 @@ jobs:
           token: ${{ github.token }}
 
       - name: Cache SwiftPM artifacts and repositories
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             .build/artifacts
@@ -580,7 +580,7 @@ jobs:
 
       - name: Upload HaishinKit test log
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: haishinkit-swift-test-logs
           path: .build/haishinkit-test-results
@@ -594,7 +594,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Authenticate SwiftPM GitHub dependencies
         uses: ./.github/actions/swiftpm-auth
@@ -602,7 +602,7 @@ jobs:
           token: ${{ github.token }}
 
       - name: Cache SwiftPM artifacts and repositories
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             .build/artifacts
@@ -748,7 +748,7 @@ jobs:
 
       - name: Upload HaishinKit macOS test log
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: haishinkit-macos-swift-test-logs
           path: .build/haishinkit-macos-test-results
@@ -767,7 +767,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Authenticate SwiftPM GitHub dependencies
         uses: ./.github/actions/swiftpm-auth
@@ -775,7 +775,7 @@ jobs:
           token: ${{ github.token }}
 
       - name: Cache SwiftPM artifacts and repositories
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             .build/artifacts
@@ -897,7 +897,7 @@ jobs:
         id: tsan_upload
         if: ${{ !cancelled() }}
         continue-on-error: true
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: haishinkit-tsan-logs-${{ matrix.platform }}
           path: .build/haishinkit-tsan-${{ matrix.platform }}
@@ -913,7 +913,7 @@ jobs:
         id: tsan_upload_retry
         if: ${{ !cancelled() && steps.tsan_upload.outcome == 'failure' }}
         continue-on-error: true
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: haishinkit-tsan-logs-${{ matrix.platform }}-retry
           path: .build/haishinkit-tsan-${{ matrix.platform }}
