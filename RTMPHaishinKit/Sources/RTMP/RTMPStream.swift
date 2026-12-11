@@ -1215,7 +1215,7 @@ extension RTMPStream: _Stream {
                 // 送 header 期間佇列可能已作廢（例如輸出失敗），再次確認。
                 guard outputQueue.isOpen else { return }
                 // 保留編碼器交付的 DTS；輸出回呼先後不代表來源時鐘偏移。
-                let timedelta = videoTimestamp.update(decodeTimeStamp, source: "video", originalSeconds: decodeTimeStamp.seconds, preserveForwardGaps: true)
+                let timedelta = videoTimestamp.update(decodeTimeStamp, source: "video", originalSeconds: decodeTimeStamp.seconds, preserveForwardGaps: true, maxForwardGapSeconds: 2.0)
                 frameCount += 1
                 // composition time = wire PTS − wire DTS（保證 ≥ 0）。無 B-frame 時
                 // PTS == DTS 故為 0；composition time 僅反映編碼重排，不混入跨軌補償
@@ -1470,7 +1470,7 @@ extension RTMPStream: _Stream {
                 publishThroughputLogCount += 1
                 if publishThroughputLogCount % 30 == 0 {
                     await connection?.log(.debug, "publish timeline",
-                        detail: "schema=2 generation=\(publishGeneration) alignment=audioRebase origins=perTrackFirstSample units=seconds clockComparison=unverified contentSync=notMeasured relativeOffsetError=\(relativeOffsetErrorDescription) sourceStartOffset=\(sourceStartOffsetDescription) generatedAVOffset=\(videoTimestamp.cumulativeTime - audioTimestamp.cumulativeTime) videoCompensation=0 audioResyncs=\(audioTimestamp.diagnostics.sourceRebases) video{\(videoTimestamp.diagnostics.logDescription)} audio{\(audioTimestamp.diagnostics.logDescription)}")
+                        detail: "schema=2 generation=\(publishGeneration) alignment=audioRebase origins=perTrackFirstSample units=seconds clockComparison=unverified contentSync=notMeasured relativeOffsetError=\(relativeOffsetErrorDescription) sourceStartOffset=\(sourceStartOffsetDescription) generatedAVOffset=\(videoTimestamp.cumulativeTime - audioTimestamp.cumulativeTime) videoCompensation=\(videoTimestamp.diagnostics.clampCount) audioResyncs=\(audioTimestamp.diagnostics.sourceRebases) video{\(videoTimestamp.diagnostics.logDescription)} audio{\(audioTimestamp.diagnostics.logDescription)}")
                     await connection?.log(.debug, "publish media timing",
                         detail: "schema=1 generation=\(publishGeneration) boundary=messageQueue units=seconds \(encodingTracker.timingLogDescription)")
                     await connection?.log(.debug, "publish throughput",

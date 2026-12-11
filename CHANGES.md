@@ -1,5 +1,13 @@
 # HaishinKitFixSwfit — 改動說明
 
+## 2026.12.11 直播影片長 gap 上限（GMT+8）
+
+- 問題：ScreenCaptureKit 曾出現 video 回呼 starvation（約 2.05–2.59 秒），audio 持續；RTMP 時間軸保留整段 gap，播放器看到 video-only 空洞後可能停在後段不回來。
+- `RTMPTimestamp.update` 新增可選 `maxForwardGapSeconds`；`RTMPStream` 對 video 明確傳入 2 秒上限。短於上限的 VFR gap 仍保留，超過時壓縮成上一個正常 delta，並記錄 `RTMPTimestamp gap compressed`。
+- `publish timeline` 的 `videoCompensation` 改為顯示影片 clamp 次數，不再固定 0。
+- 新增 `videoForwardGapCapOnlyCompressesLongGap` 測試：1.967 秒 gap 保留、3 秒 gap 壓縮；既有 extended timestamp 測試仍使用未設上限的呼叫，保留原行為。
+- 本機 `swiftc -parse`／`swift test` 待 Apple 環境；尚未更新 ReplyKit pin。
+
 ## 2026.12.11 音訊輸出格式不依賴 app 軌第一筆 sample（GMT+8）
 
 - `AudioMixerSettings` 新增由 `sampleRate`／`channels` 直接建立 output format 的路徑；`AudioMixerByMultiTrack` 在設定套用時先採用明確格式，不再要求 `outputFormatTrack`（app）先送 sample。

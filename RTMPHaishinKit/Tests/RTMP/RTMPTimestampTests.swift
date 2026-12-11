@@ -111,6 +111,24 @@ import Testing
         #expect(abs(timestamp.diagnostics.sourceMinusGeneratedSeconds ?? 100) < 0.002)
     }
 
+    /// 直播影片可設定上限：短 VFR gap 保留，超過上限的單次長缺口壓縮。
+    @Test func videoForwardGapCapOnlyCompressesLongGap() {
+        var short = RTMPTimestamp<CMTime>()
+        _ = short.update(CMTime(seconds: 100, preferredTimescale: 1000), preserveForwardGaps: true, maxForwardGapSeconds: 2)
+        _ = short.update(CMTime(seconds: 100.033, preferredTimescale: 1000), preserveForwardGaps: true, maxForwardGapSeconds: 2)
+        let shortGap = short.update(CMTime(seconds: 102, preferredTimescale: 1000), preserveForwardGaps: true, maxForwardGapSeconds: 2)
+        #expect(shortGap == 1967)
+        #expect(short.diagnostics.clampCount == 0)
+
+        var long = RTMPTimestamp<CMTime>()
+        _ = long.update(CMTime(seconds: 100, preferredTimescale: 1000), preserveForwardGaps: true, maxForwardGapSeconds: 2)
+        _ = long.update(CMTime(seconds: 100.033, preferredTimescale: 1000), preserveForwardGaps: true, maxForwardGapSeconds: 2)
+        let longGap = long.update(CMTime(seconds: 103, preferredTimescale: 1000), preserveForwardGaps: true, maxForwardGapSeconds: 2)
+        #expect(longGap == 33)
+        #expect(long.diagnostics.clampCount == 1)
+        #expect(abs(long.cumulativeTime - 0.066) < 0.001)
+    }
+
     /// 長停頓可能使用 extended timestamp；不得以兩秒或 24-bit 邊界縮短。
     @Test func videoPreservesExtendedTimestampGap() {
         var timestamp = RTMPTimestamp<CMTime>()

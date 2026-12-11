@@ -118,8 +118,10 @@ struct RTMPTimestamp<T: RTMPTimeConvertible> {
     ///   - preferredDelta: 壓縮音訊封包的標稱時長；nil 使用來源差值。
     ///   - originalSeconds: 補償前時間，僅供診斷。
     ///   - preserveForwardGaps: 保留有限且可表示的向前間隔；不把長間隔當作時鐘重設。
+    ///   - maxForwardGapSeconds: 可選的保留上限；超過時壓縮成上一個正常 delta。
+    ///     只給直播影片使用，避免單次長缺口讓播放器停在空洞後不回來。
     /// - Returns: 本次毫秒差值；無法表示的時間回傳零並保留原基準，另記錄警告。
-    mutating func update(_ value: T, source: String = "", allowJump: Bool = false, preferredDelta: TimeInterval? = nil, originalSeconds: TimeInterval? = nil, preserveForwardGaps: Bool = false) -> UInt32 {
+    mutating func update(_ value: T, source: String = "", allowJump: Bool = false, preferredDelta: TimeInterval? = nil, originalSeconds: TimeInterval? = nil, preserveForwardGaps: Bool = false, maxForwardGapSeconds: TimeInterval? = nil) -> UInt32 {
         guard value.seconds.isFinite else {
             logger.warn("RTMPTimestamp invalid: \(source) non-finite source")
             return 0
@@ -194,6 +196,15 @@ struct RTMPTimestamp<T: RTMPTimeConvertible> {
             timedelta = lastNormalDelta
         } else if timedelta > kRTMPTimestamp_maxDelta, !allowJump, !preserveForwardGaps {
             logger.warn("RTMPTimestamp jump: \(source) new=\(value.seconds) last=\(updatedAt) delta=\(timedelta)ms")
+            clamped = true
+            timedelta = lastNormalDelta
+        } else if let maxForwardGapSeconds,
+                  maxForwardGapSeconds.isFinite,
+                  maxForwardGapSeconds > 0,
+                  timedelta > maxForwardGapSeconds * 1000 {
+            // 直播影片的來源可能長時間沒有回呼；保留整段 gap 會讓下游看到
+            // video-only 空洞。只在呼叫端明確給上限時壓縮，短 VFR gap 不受影響。
+            logger.warn("RTMPTimestamp gap compressed: \(source) gap=\(timedelta)ms limit=\(maxForwardGapSeconds * 1000)ms")
             clamped = true
             timedelta = lastNormalDelta
         }
