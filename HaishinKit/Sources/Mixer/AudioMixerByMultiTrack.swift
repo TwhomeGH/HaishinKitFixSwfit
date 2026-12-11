@@ -57,10 +57,11 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
             echoCancelers.forEach { $0.reset() }
         }
         if newValue.invalidateOutputFormat(previous) {
-            // 輸出格式來源軌變更時，要從「新的來源軌」的實際來源格式重新推導
-            // outputFormat，而不是沿用舊 inSourceFormat（可能還是舊來源軌的）。
-            // track 尚未建立/設定時退回 inSourceFormat。
-            if let format = tracks[newValue.resolvedOutputFormatTrack]?.inputFormat?.formatDescription {
+            // 先採用明確的輸出取樣率／聲道數；這條路徑不需要任何來源軌
+            // 先送資料，能讓 mic-only 或 app 完全沒有 sample 時仍建立 mixer。
+            if let explicit = newValue.makeExplicitOutputFormat() {
+                outputFormat = explicit
+            } else if let format = tracks[newValue.resolvedOutputFormatTrack]?.inputFormat?.formatDescription {
                 outputFormat = newValue.makeOutputFormat(format)
             } else if let inSourceFormat {
                 outputFormat = newValue.makeOutputFormat(inSourceFormat)
@@ -198,7 +199,7 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
             guard let self else { return }
             self.workAudit.begin(ticket)
             defer { self.workAudit.finish() }
-            if self._settings.resolvedOutputFormatTrack == track {
+            if self.outputFormat == nil || self._settings.resolvedOutputFormatTrack == track {
                 self.inSourceFormat = buffer.formatDescription
             }
             self.track(for: track)?.append(buffer)
@@ -212,7 +213,7 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
             guard let self else { return }
             self.workAudit.begin(ticket)
             defer { self.workAudit.finish() }
-            if self._settings.resolvedOutputFormatTrack == track {
+            if self.outputFormat == nil || self._settings.resolvedOutputFormatTrack == track {
                 self.inSourceFormat = buffer.format.formatDescription
             }
             self.track(for: track)?.append(buffer, when: when)

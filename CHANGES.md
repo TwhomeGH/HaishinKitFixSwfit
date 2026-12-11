@@ -1,5 +1,13 @@
 # HaishinKitFixSwfit — 改動說明
 
+## 2026.12.11 音訊輸出格式不依賴 app 軌第一筆 sample（GMT+8）
+
+- `AudioMixerSettings` 新增由 `sampleRate`／`channels` 直接建立 output format 的路徑；`AudioMixerByMultiTrack` 在設定套用時先採用明確格式，不再要求 `outputFormatTrack`（app）先送 sample。
+- `append` 在 output format 尚未建立時，會接受第一個有資料的軌作為 fallback；mic-only 或 app 完全沒有 sample 時仍可建立 mixer 並輸出。
+- `outputFormatTrack` 降級為 `sampleRate`／`channels` 為 0 時的格式提示；`mainTrack` 仍只負責混音時鐘。
+- 新增 `AudioMixerByMultiTrackTests.micOnlyWithoutAppTrack`：只有 mic 軌、app 沒有 sample、明確 48k/2ch 時必須輸出 2ch。
+- 本機 `swiftc -parse` 通過；Apple SDK 編譯與測試待 CI。
+
 ## 2026.12.07 04:35 修正音訊診斷計時器協定型別（GMT+8）
 
 - workAuditTimer 改為 `(any DispatchSourceTimer)?`，符合 ExistentialAny 設定，處理 CI 的協定型別警告；不改計時器生命週期或診斷行為。

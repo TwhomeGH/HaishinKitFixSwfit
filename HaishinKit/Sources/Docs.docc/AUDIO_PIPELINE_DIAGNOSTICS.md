@@ -108,6 +108,13 @@ let diag = await mediaMixer.audioPipelineDiagnostics()
 門檻以秒表示，換算樣本時使用實際取樣率（先前寫死 48,000 samples：44.1k 實際是 1.09s、16k 是 3s）。
 非 Apple 平台的驗證：`.cortexkit/verify-audio-timeline-policy.swift`。
 
+## 輸出格式與主軌
+
+- `sampleRate`／`channels` 若非 0，會直接建立 output format，不要求任何來源軌先送資料；mic-only、App 完全沒有 sample 時仍能建立 mixer。
+- `outputFormatTrack` 只在 `sampleRate`／`channels` 為 0 時作為格式來源提示，不再決定 mixer 能否初始化。
+- `mainTrack` 只決定混音時鐘；mic 送靜音 frames 時仍由真實 sample 推進，不是合成時間軸。mic 完全停止送資料超過 0.25 秒後，`activeClockTrack` 才 fallback 到其他軌。
+- `mixerReady=false` 且 tracks 一直為空時，先檢查 output format 是否已建立，不要把「沒有輸出」誤判成靜音。
+
 ## 相關
 
 - `HaishinKit/Sources/Docs.docc/AUDIO_MULTITRACK_ALIGNMENT.md`（跨軌對齊、死區、AEC）

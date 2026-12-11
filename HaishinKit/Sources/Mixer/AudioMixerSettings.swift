@@ -14,10 +14,12 @@ public struct AudioMixerSettings: Codable, Sendable {
     static let commonFormat: AVAudioCommonFormat = .pcmFormatInt16
     #endif
 
-    /// Specifies the sampleRate of audio output. A value of 0 will be the same as the main track source.
+    /// Specifies the sampleRate of audio output. A value of 0 will follow the
+    /// output-format source track (or the first track with a format).
     public let sampleRate: Float64
 
-    /// Specifies the channels of audio output. A value of 0 will be the same as the main track source.
+    /// Specifies the channels of audio output. A value of 1 or 2 is an explicit
+    /// channel policy; 0 falls back to the output-format source track.
     /// - Warning: If you are using IOStreamRecorder, please set it to 1 or 2. Otherwise, the audio will not be saved in local recordings.
     public let channels: UInt32
 
@@ -42,8 +44,9 @@ public struct AudioMixerSettings: Codable, Sendable {
     /// reference/target 已完全脫離 mainTrack（見 `echoCancellationReferenceTrack`）。
     public var mainTrack: UInt8
 
-    /// Specifies the track whose source format defines the mixer output format
-    /// (sample rate / channels when `sampleRate` / `channels` are 0).
+    /// Specifies the track whose source format is used when `sampleRate` or
+    /// `channels` is 0. Explicit non-zero `sampleRate` / `channels` take
+    /// precedence and do not require this track to produce a sample first.
     ///
     /// 與 `mainTrack`（混音時鐘 + 免對齊參考）**脱鉤**：main track 可以是持續
     /// 輸出的 mic（穩定時鐘），輸出格式則可取自 app 軌（保留立體聲），避免
@@ -123,39 +126,50 @@ public struct AudioMixerSettings: Codable, Sendable {
         }
         let sampleRate = min(sampleRate == 0 ? format.sampleRate : sampleRate, Self.maximumSampleRate)
         let channelCount = channels == 0 ? min(format.channelCount, maximumNumberOfChannels) : channels
-        // 輸出格式一律採 interleaved。來源若是 non-interleaved（例如 ScreenCaptureKit 的
-        // float32 planar 音訊），沿用 `format.isInterleaved` 會推導出 non-interleaved 的
-        // 輸出格式，使 MultiChannelMixer／GenericOutput 在 initialize／render 階段失敗
-        // → mixer 完全不輸出（推流無聲）。混音結果不受 interleaving 影響。
-        // 1／2 聲道不需要 channel layout；帶 layout 的 interleaved 2ch
-        // 在部分 macOS AudioUnit 會讓 mixer input stream format 回 -10868。
+        return Self.makeOutputFormat(sampleRate: sampleRate, channelCount: channelCount)
+    }
+
+    /// 由明確的輸出取樣率與聲道數建立格式；不需要任何來源軌先送資料。
+    /// 這是 mic-only／app 完全沒有 sample 時仍能建立 mixer 的路徑。
+    func makeExplicitOutputFormat() -> AVAudioFormat? {
+        guard sampleRate > 0, channels > 0 else {
+            return nil
+        }
+        return Self.makeOutputFormat(
+            sampleRate: min(sampleRate, Self.maximumSampleRate),
+            channelCount: min(channels, maximumNumberOfChannels)
+        )
+    }
+
+    private static func makeOutputFormat(sampleRate: Float64,
+                                          channelCount: UInt32) -> AVAudioFormat? {
+        let channelCount = max(channelCount, 1)
         if channelCount <= 2 {
-            // macOS MultiChannelMixer 的 2ch Float32 不接受 interleaved，
-            // iOS 的 2ch Int16 則不接受 non-interleaved 而回 -10868。
-            // 1ch 兩平台都用 interleaved；2ch 依平台與底層格式選擇。
-            let interleaved: Bool
-            if Self.commonFormat == .pcmFormatInt16 {
-                interleaved = true
-            } else {
-                interleaved = channelCount == 1
+            if commonFormat == .pcmFormatInt16 {
+                return .init(
+                    commonFormat: commonFormat,
+                    sampleRate: sampleRate,
+                    channels: channelCount,
+                    interleaved: true
+                )
             }
             return .init(
-                commonFormat: Self.commonFormat,
+                commonFormat: commonFormat,
                 sampleRate: sampleRate,
                 channels: channelCount,
-                interleaved: interleaved
+                interleaved: channelCount == 1
             )
         }
         if let channelLayout = AVAudioUtil.makeChannelLayout(channelCount) {
             return .init(
-                commonFormat: Self.commonFormat,
+                commonFormat: commonFormat,
                 sampleRate: sampleRate,
                 interleaved: true,
                 channelLayout: channelLayout
             )
         }
         return .init(
-            commonFormat: Self.commonFormat,
+            commonFormat: commonFormat,
             sampleRate: sampleRate,
             channels: min(channelCount, 2),
             interleaved: true

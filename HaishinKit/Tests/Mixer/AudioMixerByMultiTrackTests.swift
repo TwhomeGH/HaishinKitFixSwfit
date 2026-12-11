@@ -131,6 +131,26 @@ import Testing
         #expect(!result.outputs.isEmpty)
     }
 
+    @Test("只有 mic 軌且 app 沒有 sample 仍要輸出 2ch") func micOnlyWithoutAppTrack() async throws {
+        let result = Result()
+        let mixer = AudioMixerByMultiTrack()
+        mixer.delegate = result
+        mixer.settings = .init(
+            sampleRate: 48000,
+            channels: 2,
+            mainTrack: 1,
+            outputFormatTrack: 0,
+            tracks: [1: .default]
+        )
+        for _ in 0..<4 {
+            mixer.append(1, buffer: CMAudioSampleBufferFactory.makeSinWave(48000, numSamples: 1024, channels: 1)!)
+        }
+        try await waitUntil { !result.outputs.isEmpty }
+        #expect(mixer.outputFormat?.sampleRate == 48000)
+        #expect(mixer.outputFormat?.channelCount == 2)
+        #expect(!result.outputs.isEmpty)
+    }
+
     @Test("各軌輸入格式") func inputFormats() async throws {
         let mixer = AudioMixerByMultiTrack()
         mixer.settings = .init(
