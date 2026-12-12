@@ -199,6 +199,15 @@ public actor RTMPStream {
         get { inflowLock.withLock { _videoSampleAccess } }
         set { inflowLock.withLock { _videoSampleAccess = newValue } }
     }
+    /// 直播影片長 gap 的 wire 時間軸上限；nil 表示保留來源 gap，不壓縮。
+    /// 只影響 video RTMPTimestamp，不改變 audio 時間軸。
+    public var videoGapCompressionLimit: TimeInterval? = 2.0
+
+    /// 更新直播影片 gap 壓縮上限；nil 供 A/B 停用壓縮。
+    public func setVideoGapCompressionLimit(_ seconds: TimeInterval?) {
+        videoGapCompressionLimit = seconds
+    }
+
     /// The number of video frames per seconds.
     @Published public private(set) var currentFPS: UInt16 = 0
     /// The ready state of stream.
@@ -1215,7 +1224,7 @@ extension RTMPStream: _Stream {
                 // 送 header 期間佇列可能已作廢（例如輸出失敗），再次確認。
                 guard outputQueue.isOpen else { return }
                 // 保留編碼器交付的 DTS；輸出回呼先後不代表來源時鐘偏移。
-                let timedelta = videoTimestamp.update(decodeTimeStamp, source: "video", originalSeconds: decodeTimeStamp.seconds, preserveForwardGaps: true, maxForwardGapSeconds: 2.0)
+                let timedelta = videoTimestamp.update(decodeTimeStamp, source: "video", originalSeconds: decodeTimeStamp.seconds, preserveForwardGaps: true, maxForwardGapSeconds: videoGapCompressionLimit)
                 frameCount += 1
                 // composition time = wire PTS − wire DTS（保證 ≥ 0）。無 B-frame 時
                 // PTS == DTS 故為 0；composition time 僅反映編碼重排，不混入跨軌補償
