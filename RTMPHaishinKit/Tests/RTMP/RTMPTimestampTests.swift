@@ -117,7 +117,8 @@ import Testing
         _ = short.update(CMTime(seconds: 100, preferredTimescale: 1000), preserveForwardGaps: true, maxForwardGapSeconds: 2)
         _ = short.update(CMTime(seconds: 100.033, preferredTimescale: 1000), preserveForwardGaps: true, maxForwardGapSeconds: 2)
         let shortGap = short.update(CMTime(seconds: 102, preferredTimescale: 1000), preserveForwardGaps: true, maxForwardGapSeconds: 2)
-        #expect(shortGap == 1967)
+        // CMTime 秒轉毫秒會有 1ms 截斷，保留 gap 的驗證使用容差。
+        #expect(abs(Int(shortGap) - 1967) <= 1)
         #expect(short.diagnostics.clampCount == 0)
 
         var long = RTMPTimestamp<CMTime>()
