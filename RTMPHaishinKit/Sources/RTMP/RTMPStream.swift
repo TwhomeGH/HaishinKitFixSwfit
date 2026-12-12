@@ -965,6 +965,21 @@ public actor RTMPStream {
         let detail = "publish=\(generation) " + snapshot.summary(since: lastVideoDiagnosticSnapshot)
         lastVideoDiagnosticSnapshot = snapshot
         await connection?.log(.info, "VideoQueue", detail: detail, always: true)
+        await logVideoStreamDiagnostics(snapshot)
+    }
+
+    /// AsyncStream 兩端的近似流量；yielded 是編碼器交付，consumed 是 RTMPStream 收到。
+    /// 兩者不是同一個 tracker，差值只能當作 in-flight 估計，不能當掉幀數。
+    private func logVideoStreamDiagnostics(_ snapshot: VideoPipelineSnapshot) async {
+        let encoder = snapshot.encoder?.events ?? [:]
+        let output = snapshot.output?.events ?? [:]
+        let yielded = encoder[VideoPipelineEvent.encoderDelivered.rawValue]?.count ?? 0
+        let rejected = encoder[VideoPipelineEvent.encoderYieldRejected.rawValue]?.count ?? 0
+        let consumed = output[VideoPipelineEvent.encodedReceived.rawValue]?.count ?? 0
+        let inFlight = yielded >= consumed ? yielded - consumed : 0
+        await connection?.log(.info, "VideoStream",
+            detail: "yielded=\(yielded) yieldRejected=\(rejected) consumed=\(consumed) inFlightApprox=\(inFlight)",
+            always: true)
     }
 
     private func stopPublishTasks() {
