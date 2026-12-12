@@ -52,6 +52,7 @@ final class VideoCodec {
             oldValue?.invalidate()
             encoderOutputState = VideoEncoderOutputState(diagnostics: diagnostics)
             diagnostics.record(.encoderSessionChanged)
+            onLog?("VideoSession event=sessionChanged hasSession=\(session != nil)")
             invalidateSession = false
         }
     }
@@ -120,7 +121,9 @@ final class VideoCodec {
     }
 
     private func resetSessionState(reason: @autoclosure () -> String, clearInputFormat: Bool) {
-        logger.info("VideoCodec reset session:", reason())
+        let resetReason = reason()
+        logger.info("VideoCodec reset session:", resetReason)
+        onLog?("VideoSession event=reset reason=\(resetReason)")
         session = nil
         invalidateSession = true
         if clearInputFormat {
@@ -201,6 +204,7 @@ final class VideoCodec {
             inputFormat = sampleBuffer.formatDescription
             if invalidateSession {
                 logger.info("VideoCodec creating new session")
+                onLog?("VideoSession event=create")
                 if sampleBuffer.formatDescription?.isCompressed == true {
                     session = try VTSessionMode.decompression.makeSession(self)
                 } else {
@@ -243,6 +247,7 @@ final class VideoCodec {
         } catch {
             diagnostics.record(.encoderRecovery)
             logger.warn("VideoCodec.encode error: \(error)")
+            onLog?("VideoSession event=invalid detail=\(error)")
             resetSessionState(reason: "encode error \(error)", clearInputFormat: true)
             // Progressive backoff: after VT failure, halve the accepted-frame rate
             // by doubling the drop ratio (capped at the 15fps floor ratio).
@@ -328,6 +333,7 @@ extension VideoCodec: Runner {
         startedAt = passthrough ? .zero : CMClockGetTime(CMClockGetHostTimeClock())
         hasAcceptedFrame = false
         isRunning = true
+        onLog?("VideoSession event=start")
     }
 
     func stopRunning() {
@@ -352,5 +358,6 @@ extension VideoCodec: Runner {
         lastPushedFrameRate = nil
         pendingFrameCount = nil
         lastPendingFrameSampleTime = .distantPast
+        onLog?("VideoSession event=stop")
     }
 }
