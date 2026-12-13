@@ -313,10 +313,6 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
         self.mixerNode = mixerNode
         self.outputNode = outputNode
         setupStage = "done"
-        // 新增軌會重建節點；若已有緩衝資料，舊 timer 已被 stop，需重新啟動。
-        if !tracks.isEmpty {
-            startOutputClockIfNeeded()
-        }
         registerRouteObservation()
         if logger.isEnabledFor(level: .info) {
             logger.info("mixerAudioUnit: \(mixerNode)")
