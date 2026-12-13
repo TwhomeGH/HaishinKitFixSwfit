@@ -101,14 +101,6 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
         }
     }
     private var anchor: AVAudioTime?
-    // 獨立輸出時鐘：由 timer 拉取 mix()，不再由任何輸入軌的 callback 推進。
-    private var outputClockTimer: (any DispatchSourceTimer)?
-    private var outputClockStartTimer: (any DispatchSourceTimer)?
-    private var clockOriginUptime: TimeInterval?
-    private var clockOriginSampleTime: AVAudioFramePosition = AudioMixerByMultiTrack.defaultSampleTime
-    private var isOutputClockRunning = false
-    private var clockTickLogs = 0
-    private var renderLogs = 0
     private var buffers: [UInt8: AudioRingBuffer] = [:] {
         didSet {
             if logger.isEnabledFor(level: .trace) {
@@ -178,7 +170,6 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
 
     deinit {
         workAuditTimer?.cancel()
-        stopOutputClock()
         if let report = workAudit.report(force: true) { logger.info("[AudioWorkAudit] lifecycle=release \(report)") }
         routeObserver.stop()
         if let mixerNode = mixerNode {
@@ -263,14 +254,11 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
         }
         mixerNode = nil
         outputNode = nil
-        stopOutputClock()
         guard let outputFormat else {
             return
         }
         sampleTime = Self.defaultSampleTime
         anchor = nil
-        clockOriginUptime = nil
-        clockOriginSampleTime = Self.defaultSampleTime
         lastOutputPosition.removeAll()
         lastOutputUptime.removeAll()
         setupStage = "mixer.init"
@@ -343,77 +331,27 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
         }
     }
 
-    /// 由第一個有資料的軌啟動；若其他既有軌尚未送資料，先給短暫啟動寬限，
-    /// 避免時鐘先跑一段、晚到的軌第一筆樣本被 align 當成過期丟棄。
-    private func startOutputClockIfNeeded(force: Bool = false) {
-        guard !isOutputClockRunning, outputNode != nil else { return }
-        let hasPendingTrack = tracks.count > 1 && tracks.keys.contains {
-            (buffers[$0]?.counts ?? 0) == 0
+    /// 任一 producer 都可以推進輸出；沒有任何軌擁有時鐘特權。
+    /// 先到的軌把播放頭推到自己的區塊末端，另一軌在 render 時對齊到同一個
+    /// `sampleTime`。因此 App 停止時 mic 可繼續，mic 靜音時 App 也可繼續。
+    private func pumpMix(to when: AVAudioTime, numberOfFrames: AVAudioFrameCount) {
+        guard outputNode != nil else { return }
+        let position = when.sampleTime
+        let endPosition = position + Int64(numberOfFrames)
+        if sampleTime == Self.defaultSampleTime {
+            sampleTime = position
+            anchor = when
+        } else if anchor == nil {
+            anchor = when
         }
-        guard force || !hasPendingTrack else {
-            scheduleOutputClockStart()
+        guard endPosition > sampleTime else {
+            workAudit.skipped()
             return
         }
-        outputClockStartTimer?.cancel()
-        outputClockStartTimer = nil
-        let now = ProcessInfo.processInfo.systemUptime
-        clockOriginUptime = now
-        clockOriginSampleTime = sampleTime
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 0.01, repeating: 0.01, leeway: .milliseconds(1))
-        timer.setEventHandler { [weak self] in
-            self?.outputClockTick()
-        }
-        outputClockTimer = timer
-        isOutputClockRunning = true
-        timer.activate()
-        logger.info("[AudioClock] start tracks=\(tracks.count) sampleTime=\(sampleTime) counts=\(tracks.keys.sorted().map { "\($0):\(buffers[$0]?.counts ?? -1)" }.joined(separator: ","))")
-    }
-
-    private func scheduleOutputClockStart() {
-        guard outputClockStartTimer == nil, !isOutputClockRunning else { return }
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 0.1)
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.outputClockStartTimer?.cancel()
-            self.outputClockStartTimer = nil
-            self.startOutputClockIfNeeded(force: true)
-        }
-        outputClockStartTimer = timer
-        timer.activate()
-    }
-
-    private func stopOutputClock() {
-        outputClockStartTimer?.cancel()
-        outputClockStartTimer = nil
-        outputClockTimer?.cancel()
-        outputClockTimer = nil
-        isOutputClockRunning = false
-        clockOriginUptime = nil
-        clockOriginSampleTime = Self.defaultSampleTime
-    }
-
-    /// 以實際經過時間決定目標播放位置；兩個 producer 只負責填 buffer，
-    /// 不再有任一軌可以決定輸出是否存在。
-    private func outputClockTick() {
-        guard let outputNode, let originUptime = clockOriginUptime else { return }
-        let sampleRate = outputNode.format.sampleRate
-        let elapsed = max(0, ProcessInfo.processInfo.systemUptime - originUptime)
-        let target = clockOriginSampleTime + AVAudioFramePosition(elapsed * sampleRate)
-        if clockTickLogs < 5 {
-            clockTickLogs += 1
-            logger.info("[AudioClock] tick target=\(target) sampleTime=\(sampleTime) counts=\(tracks.keys.sorted().map { "\($0):\(buffers[$0]?.counts ?? -1)" }.joined(separator: ","))")
-        }
-        var rendered = 0
-        // 一律用完整 1024-frame block；AudioUnitRender 對 partial block 的
-        // 行為在 macOS／iOS 不一致，會讓 macOS 測試出現 mixer error。
-        let block = Int64(kAudioMixerTrack_frameCapacity)
-        while sampleTime + block <= target, rendered < 8 {
-            let before = sampleTime
-            mix(numberOfFrames: kAudioMixerTrack_frameCapacity)
-            guard sampleTime > before else { break }
-            rendered += 1
+        workAudit.catchup(frames: endPosition - sampleTime)
+        while sampleTime < endPosition {
+            let frames = AVAudioFrameCount(min(Int64(kAudioMixerTrack_frameCapacity), endPosition - sampleTime))
+            mix(numberOfFrames: frames)
         }
     }
 
@@ -423,12 +361,7 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
         }
         // 所有軌都是平等 producer；每一軌都對齊到同一個 output sampleTime。
         // 沒有資料或音量為 0 的軌只貢獻靜音，不影響另一軌。
-        let countsBeforeAlign = buffer.counts
         buffer.align(to: sampleTime)
-        if renderLogs < 6 {
-            renderLogs += 1
-            logger.info("[AudioClock] render track=\(track) position=\(sampleTime) before=\(countsBeforeAlign) after=\(buffer.counts)")
-        }
         let available = buffer.counts
         if available == 0 {
             guard let bufferList = UnsafeMutableAudioBufferListPointer(ioData) else {
@@ -463,10 +396,6 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
             let buffer = try outputNode.render(numberOfFrames: numberOfFrames, sampleTime: sampleTime)
             mixerOutputFrames += 1
             outputChannelRMS = Self.channelRMS(buffer)
-            if clockTickLogs < 8 {
-                clockTickLogs += 1
-                logger.info("[AudioClock] mix frames=\(numberOfFrames) position=\(sampleTime) rms=\(outputChannelRMS)")
-            }
             refreshDiagnosticsCache()
             let time = AVAudioTime(sampleTime: sampleTime, atRate: outputNode.format.sampleRate)
             if let anchor {
@@ -550,13 +479,8 @@ extension AudioMixerByMultiTrack: AudioMixerTrackDelegate {
             }
         }
         buffers[track.id]?.append(bufferToAppend, when: when)
-        if !isOutputClockRunning {
-            if sampleTime == Self.defaultSampleTime {
-                sampleTime = when.sampleTime
-            }
-            if anchor == nil { anchor = when }
-            startOutputClockIfNeeded()
-        }
+        // 任一軌都可以推進輸出；不再有 mainTrack 時鐘特權。
+        pumpMix(to: when, numberOfFrames: audioPCMBuffer.frameLength)
     }
 
     /// 解析 AEC 的 (reference, target) 對：
