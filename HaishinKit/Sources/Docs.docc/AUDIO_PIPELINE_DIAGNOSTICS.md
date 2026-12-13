@@ -109,15 +109,15 @@ let diag = await mediaMixer.audioPipelineDiagnostics()
 門檻以秒表示，換算樣本時使用實際取樣率（先前寫死 48,000 samples：44.1k 實際是 1.09s、16k 是 3s）。
 非 Apple 平台的驗證：`.cortexkit/verify-audio-timeline-policy.swift`。
 
-## 獨立輸出時鐘
+## 平等 producer 與輸出推進
 
-`AudioMixerByMultiTrack` 不再由 App／mic 任一軌的 callback 推進輸出；兩軌都是平等
-producer，只負責 append／resample／ring buffer。
+`AudioMixerByMultiTrack` 不再由固定 main track 推進輸出；任一有資料的 producer
+都可以推進 `sampleTime`，另一軌在 render 時對齊同一個位置。
 
 ```text
-第一個有資料的軌 → 啟動 output clock
-output clock → 依實際經過時間推進 sampleTime
-每一次 output tick → 對所有軌 align 到同一個 sampleTime → mix
+任一軌 callback → append 自己的 ring buffer → pumpMix
+pumpMix → 將 sampleTime 推進到該區塊末端
+render → 所有軌 align 到同一個 sampleTime → mix
 ```
 
 因此任一軌：
@@ -129,7 +129,7 @@ output clock → 依實際經過時間推進 sampleTime
 都只貢獻該軌的靜音，不會讓另一軌停止或被 skip。
 
 舊的 `AudioClockRebase`／`MixClockAdvance` 保留給既有測試與相容參考，但
-neutral output clock 不再依賴 mainTrack 或 activeClockTrack。
+不再依賴 mainTrack 或 activeClockTrack。
 
 ## 輸出格式與主軌
 
