@@ -101,6 +101,8 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
         }
     }
     private var anchor: AVAudioTime?
+    private var renderLogs = 0
+    private var mixLogs = 0
     private var buffers: [UInt8: AudioRingBuffer] = [:] {
         didSet {
             if logger.isEnabledFor(level: .trace) {
@@ -282,6 +284,7 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
             try mixerNode.update(inputCallback: &callbackStruct, bus: bus)
             setupStage = "mixer.inputVolume(\(bus))"
             try mixerNode.update(volume: track.settings.volume, bus: bus, scope: .input)
+            logger.info("[AudioMixSetup] bus=\(bus) volume=\(track.settings.volume) muted=\(track.settings.isMuted)")
         }
         setupStage = "mixer.outputFormat"
         try mixerNode.update(format: outputFormat, bus: 0, scope: .output)
@@ -362,6 +365,11 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
         // 所有軌都是平等 producer；每一軌都對齊到同一個 output sampleTime。
         // 沒有資料或音量為 0 的軌只貢獻靜音，不影響另一軌。
         buffer.align(to: sampleTime)
+        if renderLogs < 8 {
+            renderLogs += 1
+            let trackRMS = tracks[track]?.diagnosticsSnapshot.outputChannelRMS ?? []
+            logger.info("[AudioMixDiag] render track=\(track) position=\(sampleTime) counts=\(buffer.counts) trackRMS=\(trackRMS) volume=\(tracks[track]?.settings.volume ?? -1) muted=\(tracks[track]?.settings.isMuted ?? false)")
+        }
         let available = buffer.counts
         if available == 0 {
             guard let bufferList = UnsafeMutableAudioBufferListPointer(ioData) else {
@@ -396,6 +404,10 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
             let buffer = try outputNode.render(numberOfFrames: numberOfFrames, sampleTime: sampleTime)
             mixerOutputFrames += 1
             outputChannelRMS = Self.channelRMS(buffer)
+            if mixLogs < 8 {
+                mixLogs += 1
+                logger.info("[AudioMixDiag] mix position=\(sampleTime) rms=\(outputChannelRMS)")
+            }
             refreshDiagnosticsCache()
             let time = AVAudioTime(sampleTime: sampleTime, atRate: outputNode.format.sampleRate)
             if let anchor {
