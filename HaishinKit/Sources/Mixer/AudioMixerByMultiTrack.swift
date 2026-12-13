@@ -108,6 +108,7 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
     private var clockOriginSampleTime: AVAudioFramePosition = AudioMixerByMultiTrack.defaultSampleTime
     private var isOutputClockRunning = false
     private var clockTickLogs = 0
+    private var renderLogs = 0
     private var buffers: [UInt8: AudioRingBuffer] = [:] {
         didSet {
             if logger.isEnabledFor(level: .trace) {
@@ -422,7 +423,12 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
         }
         // 所有軌都是平等 producer；每一軌都對齊到同一個 output sampleTime。
         // 沒有資料或音量為 0 的軌只貢獻靜音，不影響另一軌。
+        let countsBeforeAlign = buffer.counts
         buffer.align(to: sampleTime)
+        if renderLogs < 6 {
+            renderLogs += 1
+            logger.info("[AudioClock] render track=\(track) position=\(sampleTime) before=\(countsBeforeAlign) after=\(buffer.counts)")
+        }
         let available = buffer.counts
         if available == 0 {
             guard let bufferList = UnsafeMutableAudioBufferListPointer(ioData) else {
@@ -457,6 +463,10 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
             let buffer = try outputNode.render(numberOfFrames: numberOfFrames, sampleTime: sampleTime)
             mixerOutputFrames += 1
             outputChannelRMS = Self.channelRMS(buffer)
+            if clockTickLogs < 8 {
+                clockTickLogs += 1
+                logger.info("[AudioClock] mix frames=\(numberOfFrames) position=\(sampleTime) rms=\(outputChannelRMS)")
+            }
             refreshDiagnosticsCache()
             let time = AVAudioTime(sampleTime: sampleTime, atRate: outputNode.format.sampleRate)
             if let anchor {
