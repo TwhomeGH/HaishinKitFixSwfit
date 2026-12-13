@@ -372,10 +372,12 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
         let elapsed = max(0, ProcessInfo.processInfo.systemUptime - originUptime)
         let target = clockOriginSampleTime + AVAudioFramePosition(elapsed * sampleRate)
         var rendered = 0
-        while sampleTime < target, rendered < 8 {
-            let frames = AVAudioFrameCount(min(Int64(kAudioMixerTrack_frameCapacity), target - sampleTime))
+        // 一律用完整 1024-frame block；AudioUnitRender 對 partial block 的
+        // 行為在 macOS／iOS 不一致，會讓 macOS 測試出現 mixer error。
+        let block = Int64(kAudioMixerTrack_frameCapacity)
+        while sampleTime + block <= target, rendered < 8 {
             let before = sampleTime
-            mix(numberOfFrames: frames)
+            mix(numberOfFrames: kAudioMixerTrack_frameCapacity)
             guard sampleTime > before else { break }
             rendered += 1
         }
@@ -388,7 +390,8 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
         // 所有軌都是平等 producer；每一軌都對齊到同一個 output sampleTime。
         // 沒有資料或音量為 0 的軌只貢獻靜音，不影響另一軌。
         buffer.align(to: sampleTime)
-        if buffer.counts == 0 {
+        let available = buffer.counts
+        if available == 0 {
             guard let bufferList = UnsafeMutableAudioBufferListPointer(ioData) else {
                 return noErr
             }
@@ -397,7 +400,17 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
             }
             return noErr
         }
-        return buffer.render(inNumberFrames, ioData: ioData)
+        // 資料不足一個 output block 時先鋪零，再只寫入實際可用的樣本。
+        // 不可讓 renderInternal 回 -1；input callback 會把它變成
+        // `.unableToProvideInputData`，讓整個 mixer 被視為失敗。
+        let framesToRender = UInt32(min(available, Int(inNumberFrames)))
+        if framesToRender < inNumberFrames,
+           let bufferList = UnsafeMutableAudioBufferListPointer(ioData) {
+            for i in 0..<bufferList.count {
+                memset(bufferList[i].mData, 0, Int(bufferList[i].mDataByteSize))
+            }
+        }
+        return buffer.render(framesToRender, ioData: ioData)
     }
 
     private func mix(numberOfFrames: AVAudioFrameCount) {
