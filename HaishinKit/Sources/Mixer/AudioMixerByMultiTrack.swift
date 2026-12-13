@@ -103,6 +103,7 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
     private var anchor: AVAudioTime?
     // 獨立輸出時鐘：由 timer 拉取 mix()，不再由任何輸入軌的 callback 推進。
     private var outputClockTimer: (any DispatchSourceTimer)?
+    private var outputClockStartTimer: (any DispatchSourceTimer)?
     private var clockOriginUptime: TimeInterval?
     private var clockOriginSampleTime: AVAudioFramePosition = AudioMixerByMultiTrack.defaultSampleTime
     private var isOutputClockRunning = false
@@ -340,9 +341,19 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
         }
     }
 
-    /// 由第一個有資料的軌啟動；之後只由 output timer 推進 `sampleTime`。
-    private func startOutputClockIfNeeded() {
+    /// 由第一個有資料的軌啟動；若其他既有軌尚未送資料，先給短暫啟動寬限，
+    /// 避免時鐘先跑一段、晚到的軌第一筆樣本被 align 當成過期丟棄。
+    private func startOutputClockIfNeeded(force: Bool = false) {
         guard !isOutputClockRunning, outputNode != nil else { return }
+        let hasPendingTrack = tracks.count > 1 && tracks.keys.contains {
+            (buffers[$0]?.counts ?? 0) == 0
+        }
+        guard force || !hasPendingTrack else {
+            scheduleOutputClockStart()
+            return
+        }
+        outputClockStartTimer?.cancel()
+        outputClockStartTimer = nil
         let now = ProcessInfo.processInfo.systemUptime
         clockOriginUptime = now
         clockOriginSampleTime = sampleTime
@@ -356,7 +367,23 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
         timer.activate()
     }
 
+    private func scheduleOutputClockStart() {
+        guard outputClockStartTimer == nil, !isOutputClockRunning else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 0.1)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.outputClockStartTimer?.cancel()
+            self.outputClockStartTimer = nil
+            self.startOutputClockIfNeeded(force: true)
+        }
+        outputClockStartTimer = timer
+        timer.activate()
+    }
+
     private func stopOutputClock() {
+        outputClockStartTimer?.cancel()
+        outputClockStartTimer = nil
         outputClockTimer?.cancel()
         outputClockTimer = nil
         isOutputClockRunning = false
