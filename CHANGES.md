@@ -1,5 +1,13 @@
 # HaishinKitFixSwfit — 改動說明
 
+## 2026.12.13 修正混音時鐘倒退造成的音訊撕裂（GMT+8）
+
+- 新增 Foundation-only `AudioClockRebase`：播放頭只能初始化前進或往後方前進；新時鐘位置在目前播放頭後方時拒絕倒退，避免同一段音訊被 `advanceMix` 重混。
+- `AudioMixerByMultiTrack.track(_:didOutput:when:)` 的時鐘換手與來源跳躍改用此決策；拒絕倒退時不重設 `sampleTime` 與 `anchor`，讓新軌舊樣本由 `align` 丟棄。
+- `AudioWorkAudit` 新增 `clockRewindPrevented` 與 `clockRewind{...}` 摘要；`AudioPipelineDiagnostics` 公開 `clockRewindPrevented`。
+- 新增 `AudioClockRebaseTests`、`.cortexkit/verify-audio-clock-rebase.swift` 與 runner 登錄；本機 harness 7 項檢查通過。
+- 本機 `swiftc -parse` 與 `git diff --check` 通過；Apple 端混音行為與實機音訊仍需 CI／實測。
+
 ## 2026.12.11 直播影片長 gap 上限（GMT+8）
 
 - 問題：ScreenCaptureKit 曾出現 video 回呼 starvation（約 2.05–2.59 秒），audio 持續；RTMP 時間軸保留整段 gap，播放器看到 video-only 空洞後可能停在後段不回來。

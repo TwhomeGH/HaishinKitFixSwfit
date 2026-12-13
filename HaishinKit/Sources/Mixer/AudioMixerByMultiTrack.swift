@@ -128,6 +128,8 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
     private var advanceSkippedFrames = 0
     // 混音時鐘擁有權切換次數；切換會改變輸出時間原點，需可觀測。
     private var clockSwitchCount = 0
+    // 新時鐘位置在播放頭後方而拒絕倒退的次數；避免重混已輸出的音訊。
+    private var clockRewindPrevented = 0
     // 最近一次 setup／render 失敗原因（診斷用）。錯誤原本會被 AudioCaptureUnit 吞掉，
     // 這裡保留以便透過 AudioPipelineDiagnostics 顯示在 host 端日誌。
     private var lastError: String?
@@ -232,7 +234,8 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
             outputChannelRMS: outputChannelRMS,
             advanceSkippedBlocks: advanceSkippedBlocks,
             advanceSkippedFrames: advanceSkippedFrames,
-            clockSwitchCount: clockSwitchCount
+            clockSwitchCount: clockSwitchCount,
+            clockRewindPrevented: clockRewindPrevented
         )
         diagnosticsLock.lock()
         diagnosticsCache = snapshot
@@ -506,10 +509,18 @@ extension AudioMixerByMultiTrack: AudioMixerTrackDelegate {
             abs(when.sampleTime - $0) > jumpThreshold
         } ?? false
         if clockTrackChanged || (track.id == clockTrack && timestampJumped) {
-            workAudit.clockChanged(from: previousClockTrack, to: clockTrack,
-                delta: when.sampleTime - sampleTime, reason: clockTrackChanged ? "ownerChanged" : "sourceJump")
-            sampleTime = when.sampleTime
-            anchor = when
+            let incoming = when.sampleTime
+            if AudioClockRebase.shouldMove(current: sampleTime, incoming: incoming) {
+                workAudit.clockChanged(from: previousClockTrack, to: clockTrack,
+                    delta: incoming - sampleTime, reason: clockTrackChanged ? "ownerChanged" : "sourceJump")
+                sampleTime = incoming
+                anchor = when
+            } else {
+                clockRewindPrevented += 1
+                workAudit.noteClockRewindPrevented(from: previousClockTrack, to: clockTrack,
+                    current: sampleTime, incoming: incoming,
+                    reason: clockTrackChanged ? "ownerChanged" : "sourceJump")
+            }
         }
         if MixClockAdvance.shouldAdvance(
             track: track.id,

@@ -27,6 +27,8 @@ final class AudioWorkAudit: @unchecked Sendable {
     private var maxCatchupFrames: Int64 = 0
     private var clockChanges: UInt64 = 0
     private var clockDetail = "none"
+    private var clockRewindPrevented: UInt64 = 0
+    private var clockRewindDetail = "none"
     private var requested: UInt64 = 0
     private var applied: UInt64 = 0
     private var requestedSettings = "unknown"
@@ -86,6 +88,14 @@ final class AudioWorkAudit: @unchecked Sendable {
         clockDetail = "from=\(from),to=\(to),deltaFrames=\(delta),reason=\(reason)"
     }
 
+    /// 記錄一次「新時鐘位置在播放頭後方，因此拒絕倒退」的決策。
+    func noteClockRewindPrevented(from: UInt8, to: UInt8, current: Int64,
+                                   incoming: Int64, reason: String) {
+        lock.lock(); defer { lock.unlock() }
+        clockRewindPrevented &+= 1
+        clockRewindDetail = "from=\(from),to=\(to),current=\(current),incoming=\(incoming),reason=\(reason)"
+    }
+
     /// 世代在設定 setter 的鎖內取得，與實際 queue 套用順序分開觀察。
     func requestSettings(_ summary: String) -> UInt64 {
         lock.lock(); defer { lock.unlock() }
@@ -112,6 +122,6 @@ final class AudioWorkAudit: @unchecked Sendable {
         guard force || firstAnomaly || lastReport == nil || now - (lastReport ?? now) >= 30 else { return nil }
         lastReport = now
         reportedAnomaly = reportedAnomaly || anomaly
-        return "mixer=\(id) event=\(firstAnomaly ? "firstAnomaly" : "summary") pending=\(pending) pendingAudioSeconds=\(pendingSeconds) peakPending=\(peakPending) trackedPending=\(tracked.count) trackingMisses=\(trackingMisses) trackedOldestWait=\(oldest) runningSeconds=\(running) maxWait=\(maxWait) maxProcess=\(maxProcess) renderErrors=\(renderErrors) noProgress=\(noProgress) maxCatchupFrames=\(maxCatchupFrames) clockChanges=\(clockChanges) clock{\(clockDetail)} settingsRequested=\(requested) settingsApplied=\(applied) requested{\(requestedSettings)} applied{\(appliedSettings)} skippedBlocks=\(skippedBlocks) unknownDuration=\(unknownDuration) lastRenderError{\(lastRenderError)} action=observeOnly"
+        return "mixer=\(id) event=\(firstAnomaly ? "firstAnomaly" : "summary") pending=\(pending) pendingAudioSeconds=\(pendingSeconds) peakPending=\(peakPending) trackedPending=\(tracked.count) trackingMisses=\(trackingMisses) trackedOldestWait=\(oldest) runningSeconds=\(running) maxWait=\(maxWait) maxProcess=\(maxProcess) renderErrors=\(renderErrors) noProgress=\(noProgress) maxCatchupFrames=\(maxCatchupFrames) clockChanges=\(clockChanges) clock{\(clockDetail)} clockRewindPrevented=\(clockRewindPrevented) clockRewind{\(clockRewindDetail)} settingsRequested=\(requested) settingsApplied=\(applied) requested{\(requestedSettings)} applied{\(appliedSettings)} skippedBlocks=\(skippedBlocks) unknownDuration=\(unknownDuration) lastRenderError{\(lastRenderError)} action=observeOnly"
     }
 }

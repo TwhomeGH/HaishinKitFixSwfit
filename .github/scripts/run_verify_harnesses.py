@@ -72,6 +72,10 @@ HARNESSES: dict[str, list[str]] = {
         "HaishinKit/Sources/Mixer/AudioRingBufferAlignment.swift",
         ".cortexkit/verify-align.swift",
     ],
+    "audio-clock-rebase": [
+        "HaishinKit/Sources/Mixer/AudioClockRebase.swift",
+        ".cortexkit/verify-audio-clock-rebase.swift",
+    ],
 }
 
 

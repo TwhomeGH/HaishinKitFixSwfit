@@ -191,6 +191,8 @@ public struct AudioPipelineDiagnostics: Sendable {
     public let advanceSkippedFrames: Int
     /// 混音時鐘擁有權切換次數（main 恢復、main 停止或接手軌改變）。
     public let clockSwitchCount: Int
+    /// 新時鐘位置在播放頭後方而拒絕倒退的次數；正常應接近 0。
+    public let clockRewindPrevented: Int
 
     public init(
         tracks: [Track],
@@ -201,7 +203,8 @@ public struct AudioPipelineDiagnostics: Sendable {
         outputChannelRMS: [Float] = [],
         advanceSkippedBlocks: Int = 0,
         advanceSkippedFrames: Int = 0,
-        clockSwitchCount: Int = 0
+        clockSwitchCount: Int = 0,
+        clockRewindPrevented: Int = 0
     ) {
         self.tracks = tracks
         self.mixerOutputFrames = mixerOutputFrames
@@ -212,6 +215,7 @@ public struct AudioPipelineDiagnostics: Sendable {
         self.advanceSkippedBlocks = advanceSkippedBlocks
         self.advanceSkippedFrames = advanceSkippedFrames
         self.clockSwitchCount = clockSwitchCount
+        self.clockRewindPrevented = clockRewindPrevented
     }
 
     public static let empty = AudioPipelineDiagnostics(tracks: [], mixerOutputFrames: 0)

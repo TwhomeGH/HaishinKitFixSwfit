@@ -83,6 +83,7 @@ let diag = await mediaMixer.audioPipelineDiagnostics()
 | `gapJitterCount` 持續增加但 `gapFullResetCount` 不變 | 來源時鐘持續小幅倒退；時間軸被保留，但內容可能重複 |
 | `advanceSkippedBlocks` 增加 | 播放頭領先來源；代表 anchor／消費軸曾錯位（修正後應接近 0） |
 | `clockSwitchCount` 增加 | main 軌停止／恢復導致混音時鐘換手，輸出時間原點改變 |
+| `clockRewindPrevented` 增加 | 新時鐘位置在播放頭後方，已拒絕倒退；避免重混同一段音訊 |
 
 ## 設計
 
@@ -107,6 +108,21 @@ let diag = await mediaMixer.audioPipelineDiagnostics()
 
 門檻以秒表示，換算樣本時使用實際取樣率（先前寫死 48,000 samples：44.1k 實際是 1.09s、16k 是 3s）。
 非 Apple 平台的驗證：`.cortexkit/verify-audio-timeline-policy.swift`。
+
+## 時鐘換手與播放頭
+
+`AudioClockRebase`（`HaishinKit/Sources/Mixer/AudioClockRebase.swift`）是純決策函式：
+
+```text
+current == 0 且 incoming != 0 → 允許初始化前進
+incoming > current            → 允許前進
+incoming <= current           → 保留目前播放頭
+```
+
+播放頭一旦前進，就不能被較早的來源位置拉回；否則 `advanceMix` 會重混已輸出的區塊，造成重複、疊音或撕裂。時鐘換手或來源跳躍被拒絕時，
+`clockRewindPrevented` 會增加，並記錄 `clockRewind{from,to,current,incoming,reason}`。
+
+非 Apple 平台驗證：`.cortexkit/verify-audio-clock-rebase.swift`。
 
 ## 輸出格式與主軌
 
