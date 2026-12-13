@@ -82,8 +82,8 @@ let diag = await mediaMixer.audioPipelineDiagnostics()
 | `outputChannelRMS` 某聲道 ≈ 0 但來源該聲道有聲 | 該聲道在聲道映射 / 下混時被丟掉（例：stereo→mono 只取左聲道） |
 | `gapJitterCount` 持續增加但 `gapFullResetCount` 不變 | 來源時鐘持續小幅倒退；時間軸被保留，但內容可能重複 |
 | `advanceSkippedBlocks` 增加 | 播放頭領先來源；代表 anchor／消費軸曾錯位（修正後應接近 0） |
-| `clockSwitchCount` 增加 | main 軌停止／恢復導致混音時鐘換手，輸出時間原點改變 |
-| `clockRewindPrevented` 增加 | 新時鐘位置在播放頭後方，已拒絕倒退；避免重混同一段音訊 |
+| `clockSwitchCount` 增加 | 舊 input-driven 時鐘換手；neutral output clock 下應固定為 0 |
+| `clockRewindPrevented` 增加 | 舊時鐘倒退防護；neutral output clock 下應固定為 0 |
 
 ## 設計
 
@@ -109,20 +109,27 @@ let diag = await mediaMixer.audioPipelineDiagnostics()
 門檻以秒表示，換算樣本時使用實際取樣率（先前寫死 48,000 samples：44.1k 實際是 1.09s、16k 是 3s）。
 非 Apple 平台的驗證：`.cortexkit/verify-audio-timeline-policy.swift`。
 
-## 時鐘換手與播放頭
+## 獨立輸出時鐘
 
-`AudioClockRebase`（`HaishinKit/Sources/Mixer/AudioClockRebase.swift`）是純決策函式：
+`AudioMixerByMultiTrack` 不再由 App／mic 任一軌的 callback 推進輸出；兩軌都是平等
+producer，只負責 append／resample／ring buffer。
 
 ```text
-current == 0 且 incoming != 0 → 允許初始化前進
-incoming > current            → 允許前進
-incoming <= current           → 保留目前播放頭
+第一個有資料的軌 → 啟動 output clock
+output clock → 依實際經過時間推進 sampleTime
+每一次 output tick → 對所有軌 align 到同一個 sampleTime → mix
 ```
 
-播放頭一旦前進，就不能被較早的來源位置拉回；否則 `advanceMix` 會重混已輸出的區塊，造成重複、疊音或撕裂。時鐘換手或來源跳躍被拒絕時，
-`clockRewindPrevented` 會增加，並記錄 `clockRewind{from,to,current,incoming,reason}`。
+因此任一軌：
 
-非 Apple 平台驗證：`.cortexkit/verify-audio-clock-rebase.swift`。
+- 沒有資料
+- 音量為 0
+- 暫時停止
+
+都只貢獻該軌的靜音，不會讓另一軌停止或被 skip。
+
+舊的 `AudioClockRebase`／`MixClockAdvance` 保留給既有測試與相容參考，但
+neutral output clock 不再依賴 mainTrack 或 activeClockTrack。
 
 ## 輸出格式與主軌
 

@@ -26,22 +26,15 @@ public struct AudioMixerSettings: Codable, Sendable {
     /// Specifies the muted that indicates whether the audio output is muted.
     public var isMuted: Bool
 
-    /// Specifies the main track number.
+    /// Specifies the main track number for compatibility and output-format fallback.
     ///
     /// Track 編號是呼叫端自訂的（`MediaMixer.append(_:track:)` 的參數），框架
-    /// 沒有「0=mic / 1=app」的內建意義。main track 的語意：
+    /// 沒有「0=mic / 1=app」的內建意義。
     ///
-    /// - **混音時鐘**：main track 的輸出驅動混音時間軸（`sampleTime`/anchor 由它
-    ///   錨定），其他軌（跨軌 PTS 對齊）以它為基準。
-    /// - **輸出格式**：mixer 的 `outputFormat` 由 main track 的來源格式決定
-    ///   （`sampleRate`/`channels` 為 0 時沿用 main track 的格式）。
-    /// - **輸出觸發**：main track 的輸出觸發 `mix()`（把各軌混合送出）；若 main
-    ///   track 靜默（如 app 完全沒有在播放聲音），其他軌的輸出會接手推進時間軸，
-    ///   **不會停滯**。
-    ///
-    /// 慣例：ReplayKit 情境**建議設 mic 軌**（持續產生音訊最穩）。mainTrack 是
-    /// app 軌也可以（app 靜默時由 mic 接手推進），但這與 AEC 無關——AEC 的
-    /// reference/target 已完全脫離 mainTrack（見 `echoCancellationReferenceTrack`）。
+    /// 自 2026.12.13 起，混音時鐘由 `AudioMixerByMultiTrack` 的獨立 output clock
+    /// 推進，**不再由 mainTrack 或其 callback 決定**。兩軌都是平等 producer；
+    /// `mainTrack` 只保留作 `outputFormatTrack == UInt8.max` 時的格式 fallback。
+    /// 任一軌停止、靜音或音量 0 都只讓該軌貢獻靜音，不影響另一軌。
     public var mainTrack: UInt8
 
     /// Specifies the track whose source format is used when `sampleRate` or

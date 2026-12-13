@@ -71,16 +71,6 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
             tracks[id]?.settings = trackSettings
             try? mixerNode?.update(volume: trackSettings.volume, bus: id, scope: .input)
         }
-        // 只有 mainTrack 改變或目前時鐘軌已不存在時才重設；音量更新不應
-        // 把 fallback 時鐘踢回已停止的 main track。main track 尚未建立時
-        // 直接選第一個存在的軌，避免只有 App 軌卻把時鐘留在缺席的 mic。
-        if newValue.mainTrack != previous.mainTrack
-            || !newValue.tracks.keys.contains(activeClockTrack) {
-            let fallback = newValue.tracks.keys.sorted().first
-            activeClockTrack = newValue.tracks.keys.contains(newValue.mainTrack)
-                ? newValue.mainTrack
-                : (fallback ?? newValue.mainTrack)
-        }
     }
 
     private(set) var outputFormat: AVAudioFormat? {
@@ -111,6 +101,11 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
         }
     }
     private var anchor: AVAudioTime?
+    // 獨立輸出時鐘：由 timer 拉取 mix()，不再由任何輸入軌的 callback 推進。
+    private var outputClockTimer: (any DispatchSourceTimer)?
+    private var clockOriginUptime: TimeInterval?
+    private var clockOriginSampleTime: AVAudioFramePosition = AudioMixerByMultiTrack.defaultSampleTime
+    private var isOutputClockRunning = false
     private var buffers: [UInt8: AudioRingBuffer] = [:] {
         didSet {
             if logger.isEnabledFor(level: .trace) {
@@ -123,12 +118,11 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
     private var outputNode: OutputNode?
     // 累計混合輸出區塊數（AHealth 診斷用）。
     private var mixerOutputFrames = 0
-    // 播放頭已在前方而略過的區塊／樣本數；先前靜默 return，無法察覺倒退後掉音。
+    // 以下為舊的 input-driven 時鐘欄位，保留給既有診斷 API 相容；
+    // neutral output clock 下不再由 track callback 增加。
     private var advanceSkippedBlocks = 0
     private var advanceSkippedFrames = 0
-    // 混音時鐘擁有權切換次數；切換會改變輸出時間原點，需可觀測。
     private var clockSwitchCount = 0
-    // 新時鐘位置在播放頭後方而拒絕倒退的次數；避免重混已輸出的音訊。
     private var clockRewindPrevented = 0
     // 最近一次 setup／render 失敗原因（診斷用）。錯誤原本會被 AudioCaptureUnit 吞掉，
     // 這裡保留以便透過 AudioPipelineDiagnostics 顯示在 host 端日誌。
@@ -140,14 +134,10 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
     // 不會阻塞 MediaMixer actor（#5 修正）。
     private let diagnosticsLock = NSLock()
     private var diagnosticsCache = AudioPipelineDiagnostics.empty
-    // 各軌最近一次輸出的「幀結束位置」（when.sampleTime + frameLength）。
-    // 用於 main 軌靜默時由其他軌推進混音時間軸。
+    // 舊 input-driven 時鐘狀態保留型別相容；neutral clock 不再使用。
     private var lastOutputPosition: [UInt8: Int64] = [:]
-    // 各軌最近一次輸出的 wall-clock 時間，用於判斷 main track 是否已停止送資料。
     private var lastOutputUptime: [UInt8: TimeInterval] = [:]
     private let mainTrackInactivityThreshold: TimeInterval = 0.25
-    // 目前實際驅動混音時鐘的軌。正常是 _settings.mainTrack；main 停止時
-    // 只切換一次，不會每一幀用新 PTS 重覆覆寫播放頭。
     private var activeClockTrack: UInt8 = 0
     // 物理回音消除（NLMS AEC）：以 echoCancellationReferenceTrack（App 軌）為
     // reference、非 reference 軌（mic）為 target，混音前對 mic 幀相消（喇叭外放
@@ -185,6 +175,7 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
 
     deinit {
         workAuditTimer?.cancel()
+        stopOutputClock()
         if let report = workAudit.report(force: true) { logger.info("[AudioWorkAudit] lifecycle=release \(report)") }
         routeObserver.stop()
         if let mixerNode = mixerNode {
@@ -269,16 +260,16 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
         }
         mixerNode = nil
         outputNode = nil
+        stopOutputClock()
         guard let outputFormat else {
             return
         }
         sampleTime = Self.defaultSampleTime
         anchor = nil
+        clockOriginUptime = nil
+        clockOriginSampleTime = Self.defaultSampleTime
         lastOutputPosition.removeAll()
         lastOutputUptime.removeAll()
-        activeClockTrack = tracks.keys.contains(_settings.mainTrack)
-            ? _settings.mainTrack
-            : (tracks.keys.sorted().first ?? _settings.mainTrack)
         setupStage = "mixer.init"
         let mixerNode = try MixerNode(format: outputFormat)
         setupStage = "mixer.updateBusCount"
@@ -349,22 +340,54 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
         }
     }
 
+    /// 由第一個有資料的軌啟動；之後只由 output timer 推進 `sampleTime`。
+    private func startOutputClockIfNeeded() {
+        guard !isOutputClockRunning, outputNode != nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        clockOriginUptime = now
+        clockOriginSampleTime = sampleTime
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 0.01, repeating: 0.01, leeway: .milliseconds(1))
+        timer.setEventHandler { [weak self] in
+            self?.outputClockTick()
+        }
+        outputClockTimer = timer
+        isOutputClockRunning = true
+        timer.activate()
+    }
+
+    private func stopOutputClock() {
+        outputClockTimer?.cancel()
+        outputClockTimer = nil
+        isOutputClockRunning = false
+        clockOriginUptime = nil
+        clockOriginSampleTime = Self.defaultSampleTime
+    }
+
+    /// 以實際經過時間決定目標播放位置；兩個 producer 只負責填 buffer，
+    /// 不再有任一軌可以決定輸出是否存在。
+    private func outputClockTick() {
+        guard let outputNode, let originUptime = clockOriginUptime else { return }
+        let sampleRate = outputNode.format.sampleRate
+        let elapsed = max(0, ProcessInfo.processInfo.systemUptime - originUptime)
+        let target = clockOriginSampleTime + AVAudioFramePosition(elapsed * sampleRate)
+        var rendered = 0
+        while sampleTime < target, rendered < 8 {
+            let frames = AVAudioFrameCount(min(Int64(kAudioMixerTrack_frameCapacity), target - sampleTime))
+            let before = sampleTime
+            mix(numberOfFrames: frames)
+            guard sampleTime > before else { break }
+            rendered += 1
+        }
+    }
+
     private func render(_ track: UInt8, inNumberFrames: UInt32, ioData: UnsafeMutablePointer<AudioBufferList>?) -> OSStatus {
         guard let buffer = buffers[track] else {
             return noErr
         }
-        // 跨軌對齊（ReplayKit .audioApp / .audioMic）：兩軌的 `when.sampleTime`
-        // 都是來源端 PTS 派生、共用同一來源時鐘，混音時非 main track 要以 main
-        // track 的 sampleTime 對齊；否則「先到先混」會把兩軌的起始相位差與
-        // 積壓以錯誤的相對位置混入 → 回音/撕裂。main track 是時鐘本身，不可
-        // 對齊（對齊它會吃掉其內部來源 gap 的 silence 推進）。
-        // 註：`buffers[track]` 是用 outputFormat 建的，其 sampleTime 與 mixer 的
-        // sampleTime 同為 output 取樣率單位，可直接比較（無單位不一致問題）。
-        // align 只作用在非時鐘軌；fallback 接手時，時鐘軌自己不可再被
-        // 對齊到舊 main 的播放頭，否則它的新 PTS 會被當成過期資料丟棄。
-        if track != activeClockTrack {
-            buffer.align(to: sampleTime)
-        }
+        // 所有軌都是平等 producer；每一軌都對齊到同一個 output sampleTime。
+        // 沒有資料或音量為 0 的軌只貢獻靜音，不影響另一軌。
+        buffer.align(to: sampleTime)
         if buffer.counts == 0 {
             guard let bufferList = UnsafeMutableAudioBufferListPointer(ioData) else {
                 return noErr
@@ -471,103 +494,12 @@ extension AudioMixerByMultiTrack: AudioMixerTrackDelegate {
             }
         }
         buffers[track.id]?.append(bufferToAppend, when: when)
-        let previousOutputPosition = lastOutputPosition[track.id]
-        lastOutputPosition[track.id] = when.sampleTime + Int64(audioPCMBuffer.frameLength)
-        let now = ProcessInfo.processInfo.systemUptime
-        lastOutputUptime[track.id] = now
-        let previousClockTrack = activeClockTrack
-        let configuredMain = settings.mainTrack
-        let mainIsActive = isTrackActive(configuredMain, now: now)
-        let clockTrackChanged: Bool
-        if mainIsActive {
-            // main 恢復輸出時，才把時鐘交回 main；這是一次性切換。
-            clockTrackChanged = activeClockTrack != configuredMain
-            if clockTrackChanged {
-                activeClockTrack = configuredMain
+        if !isOutputClockRunning {
+            if sampleTime == Self.defaultSampleTime {
+                sampleTime = when.sampleTime
             }
-        } else if track.id != configuredMain,
-                  activeClockTrack == configuredMain
-                    || !isTrackActive(activeClockTrack, now: now) {
-            // main 停止或目前接手軌也停止，才由這一軌接手；不要每幀改時鐘。
-            clockTrackChanged = activeClockTrack != track.id
-            if clockTrackChanged {
-                activeClockTrack = track.id
-            }
-        } else {
-            clockTrackChanged = false
-        }
-        if clockTrackChanged {
-            clockSwitchCount += 1
-        }
-        let clockTrack = activeClockTrack
-        // 來源端可能主動送新的 PTS（例如網路時鐘校正或 track 重建）。只有
-        // 時鐘擁有者改變，或時鐘軌本身出現 >1 秒的不連續時才重設播放頭；
-        // 正常連續幀不可反覆覆寫 sampleTime，否則兩軌混音會被切碎。
-        let jumpThreshold = AudioTimelinePolicy.samples(
-            forSeconds: AudioTimelinePolicy.resyncSeconds, rate: outputFormat?.sampleRate ?? 48_000)
-        let timestampJumped = previousOutputPosition.map {
-            abs(when.sampleTime - $0) > jumpThreshold
-        } ?? false
-        if clockTrackChanged || (track.id == clockTrack && timestampJumped) {
-            let incoming = when.sampleTime
-            if AudioClockRebase.shouldMove(current: sampleTime, incoming: incoming) {
-                workAudit.clockChanged(from: previousClockTrack, to: clockTrack,
-                    delta: incoming - sampleTime, reason: clockTrackChanged ? "ownerChanged" : "sourceJump")
-                sampleTime = incoming
-                anchor = when
-            } else {
-                clockRewindPrevented += 1
-                workAudit.noteClockRewindPrevented(from: previousClockTrack, to: clockTrack,
-                    current: sampleTime, incoming: incoming,
-                    reason: clockTrackChanged ? "ownerChanged" : "sourceJump")
-            }
-        }
-        if MixClockAdvance.shouldAdvance(
-            track: track.id,
-            mainTrack: clockTrack,
-            mainLastOutputPosition: lastOutputPosition[clockTrack],
-            position: when.sampleTime,
-            mainIsActive: isTrackActive(clockTrack, now: now)
-        ) {
-            advanceMix(to: when, numberOfFrames: audioPCMBuffer.frameLength)
-        }
-    }
-
-    /// 指定軌是否仍在輸出；移除或停止送資料超過門檻就視為 inactive。
-    private func isTrackActive(_ id: UInt8, now: TimeInterval) -> Bool {
-        guard tracks[id] != nil, let last = lastOutputUptime[id] else {
-            return false
-        }
-        return now - last <= mainTrackInactivityThreshold
-    }
-
-    /// 推進混音時間軸到指定幀的位置，以區塊渲染（各軌由 align 對齊到正確位置）。
-    /// 正常情形一幀一個區塊；長時間靜默後恢復會一次補齊（多為 silence，可接受）。
-    private func advanceMix(to when: AVAudioTime, numberOfFrames: AVAudioFrameCount) {
-        guard outputNode != nil else {
-            return
-        }
-        let position = when.sampleTime
-        let endPosition = position + Int64(numberOfFrames)
-        if sampleTime == Self.defaultSampleTime {
-            sampleTime = position
-            anchor = when
-        } else if anchor == nil {
-            // sampleTime 已被其他路徑推進但沒有基準時，補上本次 when；
-            // 否則 mix() 會因缺 anchor 而只 render、不交給 delegate。
-            anchor = when
-        }
-        guard endPosition > sampleTime else {
-            // 此幀位置已被其他軌渲染過；仍要記錄被略過的量，避免靜默丟棄。
-            workAudit.skipped()
-            advanceSkippedBlocks += 1
-            advanceSkippedFrames += Int(min(max(0, sampleTime - endPosition), Int64(Int.max)))
-            return
-        }
-        workAudit.catchup(frames: endPosition - sampleTime)
-        while sampleTime < endPosition {
-            let frames = AVAudioFrameCount(min(Int64(kAudioMixerTrack_frameCapacity), endPosition - sampleTime))
-            mix(numberOfFrames: frames)
+            if anchor == nil { anchor = when }
+            startOutputClockIfNeeded()
         }
     }
 

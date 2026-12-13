@@ -185,13 +185,13 @@ public struct AudioPipelineDiagnostics: Sendable {
     /// 最近一次混音區塊各聲道的 RMS，陣列索引對應聲道。
     /// 可用單側測試訊號檢查下混或聲道遺失；非零值本身不能證明遠端播放正常。
     public let outputChannelRMS: [Float]
-    /// `advanceMix` 因播放頭已在前方而略過的區塊累計數。
+    /// 舊 `advanceMix` 因播放頭已在前方而略過的區塊累計數；neutral output clock 下固定為 0。
     public let advanceSkippedBlocks: Int
-    /// 上述略過區塊對應的樣本數。
+    /// 上述略過區塊對應的樣本數；neutral output clock 下固定為 0。
     public let advanceSkippedFrames: Int
-    /// 混音時鐘擁有權切換次數（main 恢復、main 停止或接手軌改變）。
+    /// 舊 input-driven 時鐘切換次數；neutral output clock 下固定為 0。
     public let clockSwitchCount: Int
-    /// 新時鐘位置在播放頭後方而拒絕倒退的次數；正常應接近 0。
+    /// 舊時鐘倒退防護次數；neutral output clock 下固定為 0。
     public let clockRewindPrevented: Int
 
     public init(

@@ -1,5 +1,13 @@
 # HaishinKitFixSwfit — 改動說明
 
+## 2026.12.13 雙軌音訊改為獨立輸出時鐘（GMT+8）
+
+- `AudioMixerByMultiTrack` 不再由 App／mic 任一軌 callback 推進混音；新增獨立 output clock timer，依實際經過時間拉取 `mix()`。
+- 兩軌都是平等 producer：只 append／resample／ring buffer；`render` 對每一軌都對齊 output `sampleTime`，沒有資料該軌只貢獻靜音。
+- 移除 `mainTrack`／`activeClockTrack`／`MixClockAdvance` 在執行時鐘上的作用；`mainTrack` 只保留設定相容與格式 fallback。
+- 輸出時鐘會在任何一軌先到時啟動，之後即使另一軌停止或音量 0 仍持續輸出。
+- 本機 `swiftc -parse` 通過；Apple 端 mixer 行為與 A–F 六情境待 CI／實測。
+
 ## 2026.12.13 修正混音時鐘倒退造成的音訊撕裂（GMT+8）
 
 - 新增 Foundation-only `AudioClockRebase`：播放頭只能初始化前進或往後方前進；新時鐘位置在目前播放頭後方時拒絕倒退，避免同一段音訊被 `advanceMix` 重混。
