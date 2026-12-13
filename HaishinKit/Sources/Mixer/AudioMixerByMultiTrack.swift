@@ -107,6 +107,7 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
     private var clockOriginUptime: TimeInterval?
     private var clockOriginSampleTime: AVAudioFramePosition = AudioMixerByMultiTrack.defaultSampleTime
     private var isOutputClockRunning = false
+    private var clockTickLogs = 0
     private var buffers: [UInt8: AudioRingBuffer] = [:] {
         didSet {
             if logger.isEnabledFor(level: .trace) {
@@ -312,6 +313,10 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
         self.mixerNode = mixerNode
         self.outputNode = outputNode
         setupStage = "done"
+        // 新增軌會重建節點；若已有緩衝資料，舊 timer 已被 stop，需重新啟動。
+        if !tracks.isEmpty {
+            startOutputClockIfNeeded()
+        }
         registerRouteObservation()
         if logger.isEnabledFor(level: .info) {
             logger.info("mixerAudioUnit: \(mixerNode)")
@@ -365,6 +370,7 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
         outputClockTimer = timer
         isOutputClockRunning = true
         timer.activate()
+        logger.info("[AudioClock] start tracks=\(tracks.count) sampleTime=\(sampleTime) counts=\(tracks.keys.sorted().map { "\($0):\(buffers[$0]?.counts ?? -1)" }.joined(separator: ","))")
     }
 
     private func scheduleOutputClockStart() {
@@ -398,6 +404,10 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
         let sampleRate = outputNode.format.sampleRate
         let elapsed = max(0, ProcessInfo.processInfo.systemUptime - originUptime)
         let target = clockOriginSampleTime + AVAudioFramePosition(elapsed * sampleRate)
+        if clockTickLogs < 5 {
+            clockTickLogs += 1
+            logger.info("[AudioClock] tick target=\(target) sampleTime=\(sampleTime) counts=\(tracks.keys.sorted().map { "\($0):\(buffers[$0]?.counts ?? -1)" }.joined(separator: ","))")
+        }
         var rendered = 0
         // 一律用完整 1024-frame block；AudioUnitRender 對 partial block 的
         // 行為在 macOS／iOS 不一致，會讓 macOS 測試出現 mixer error。
