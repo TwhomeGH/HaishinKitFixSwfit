@@ -117,6 +117,21 @@ import Testing
         })
     }
 
+    @Test("第一筆資料後輸出時鐘自行推進") func outputClockContinuesWithoutFurtherAppends() async throws {
+        let result = Result()
+        let mixer = AudioMixerByMultiTrack()
+        mixer.delegate = result
+        mixer.settings = .init(
+            sampleRate: 48000,
+            channels: 2,
+            tracks: [0: .default]
+        )
+        mixer.append(0, buffer: CMAudioSampleBufferFactory.makeSinWave(48000, numSamples: 1024, channels: 2)!)
+        try await waitUntil { result.outputs.count >= 3 }
+        #expect(result.outputs.count >= 3)
+        #expect(result.error == nil)
+    }
+
     @Test("只有 App 軌且 mainTrack 指向已移除的 mic 仍要輸出") func appOnlyWithMissingMainTrack() async throws {
         let result = Result()
         let mixer = AudioMixerByMultiTrack()

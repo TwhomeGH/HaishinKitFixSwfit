@@ -109,14 +109,15 @@ let diag = await mediaMixer.audioPipelineDiagnostics()
 門檻以秒表示，換算樣本時使用實際取樣率（先前寫死 48,000 samples：44.1k 實際是 1.09s、16k 是 3s）。
 非 Apple 平台的驗證：`.cortexkit/verify-audio-timeline-policy.swift`。
 
-## 平等 producer 與輸出推進
+## 平等 producer 與輸出時鐘
 
-`AudioMixerByMultiTrack` 不再由固定 main track 推進輸出；任一有資料的 producer
-都可以推進 `sampleTime`，另一軌在 render 時對齊同一個位置。
+`AudioMixerByMultiTrack` 不再由任何一軌 callback 推進輸出。兩軌都只是 producer：
+append／resample／放進自己的 ring buffer；輸出由**獨立 output clock** 依 host uptime
+推進，所有軌在 render 時對齊同一個 `sampleTime`。
 
 ```text
-任一軌 callback → append 自己的 ring buffer → pumpMix
-pumpMix → 將 sampleTime 推進到該區塊末端
+任一軌 callback → append 自己的 ring buffer
+output clock tick → 依 host uptime 將 sampleTime 推進到目標位置
 render → 所有軌 align 到同一個 sampleTime → mix
 ```
 
@@ -126,7 +127,9 @@ render → 所有軌 align 到同一個 sampleTime → mix
 - 音量為 0
 - 暫時停止
 
-都只貢獻該軌的靜音，不會讓另一軌停止或被 skip。
+都只貢獻該軌的靜音，不會讓另一軌停止、被 skip，也不會改變輸出時鐘。
+先到的軌不再決定 `sampleTime` 起點；時鐘只在第一筆真實資料到達後啟動，
+避免啟動時先輸出 silence 把資料擠掉。
 
 舊的 `AudioClockRebase`／`MixClockAdvance` 保留給既有測試與相容參考，但
 不再依賴 mainTrack 或 activeClockTrack。
@@ -135,7 +138,7 @@ render → 所有軌 align 到同一個 sampleTime → mix
 
 - `sampleRate`／`channels` 若非 0，會直接建立 output format，不要求任何來源軌先送資料；mic-only、App 完全沒有 sample 時仍能建立 mixer。
 - `outputFormatTrack` 只在 `sampleRate`／`channels` 為 0 時作為格式來源提示，不再決定 mixer 能否初始化。
-- `mainTrack` 只決定混音時鐘；mic 送靜音 frames 時仍由真實 sample 推進，不是合成時間軸。mic 完全停止送資料超過 0.25 秒後，`activeClockTrack` 才 fallback 到其他軌。
+- `mainTrack` 只保留設定相容與格式 fallback；不再決定混音時鐘。
 - `mixerReady=false` 且 tracks 一直為空時，先檢查 output format 是否已建立，不要把「沒有輸出」誤判成靜音。
 
 ## 相關
