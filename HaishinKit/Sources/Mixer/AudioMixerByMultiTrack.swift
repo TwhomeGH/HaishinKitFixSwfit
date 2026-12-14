@@ -18,6 +18,7 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
     private var outputClockStartUptime: TimeInterval?
     private var outputClockStartSampleTime: AVAudioFramePosition = 0
     private var outputClockSampleRate: Double = 0
+    private var lastTrackWhen: AVAudioTime?
 
     private let queue = DispatchQueue(label: "com.haishinkit.HaishinKit.AudioMixerByMultiTrack")
 
@@ -314,6 +315,10 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
         self.mixerNode = mixerNode
         self.outputNode = outputNode
         setupStage = "done"
+        // 加入第二軌時會重建 AudioUnit；若已經有資料，重建後要重新啟動輸出時鐘。
+        if let lastTrackWhen {
+            startOutputClockIfNeeded(at: lastTrackWhen)
+        }
         registerRouteObservation()
         if logger.isEnabledFor(level: .info) {
             logger.info("mixerAudioUnit: \(mixerNode)")
@@ -525,6 +530,7 @@ extension AudioMixerByMultiTrack: AudioMixerTrackDelegate {
             }
         }
         buffers[track.id]?.append(bufferToAppend, when: when)
+        lastTrackWhen = when
         // 任一軌都只負責 append；輸出由獨立時鐘推進。
         startOutputClockIfNeeded(at: when)
     }
