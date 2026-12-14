@@ -450,7 +450,10 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
             refreshDiagnosticsCache()
             let time = AVAudioTime(sampleTime: sampleTime, atRate: outputNode.format.sampleRate)
             let when = anchor.flatMap { time.extrapolateTime(fromAnchor: $0) } ?? time
-            delegate?.audioMixer(self, didOutput: buffer.muted(settings.isMuted), when: when)
+            // OutputNode 重用同一個內部 buffer；delegate 可能保留 buffer，
+            // 後續靜音或不含資料的 render 不能改寫已交付的區塊。
+            let delivered = (buffer.clone() ?? buffer).muted(settings.isMuted)
+            delegate?.audioMixer(self, didOutput: delivered, when: when)
             sampleTime += Int64(numberOfFrames)
             return true
         } catch {
