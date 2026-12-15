@@ -6,6 +6,9 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
     private static let defaultSampleTime: AVAudioFramePosition = 0
     private static let outputClockInterval: TimeInterval = 0.010
     private static let outputClockMaxCatchupSeconds: TimeInterval = 0.250
+    // 輸出時鐘比來源 PTS 落後一小段，吸收來源以 1024-frame 區塊交付的抖動；
+    // 沒有 lead 時 ring buffer 常在 0 附近，timer 會在下一塊抵達前輸出整段靜音。
+    private static let outputClockPrebufferSeconds: TimeInterval = 0.040
 
     // 專用 serial queue：所有音訊處理（append→convert→mix→AudioUnitRender）
     // 都排到這裡執行，MediaMixer actor 的 append 立即返回。convert 迴圈與
@@ -354,7 +357,8 @@ final class AudioMixerByMultiTrack: AudioMixer, @unchecked Sendable {
     private func startOutputClockIfNeeded(at when: AVAudioTime) {
         guard outputClock == nil, let outputNode else { return }
         if sampleTime == Self.defaultSampleTime {
-            sampleTime = when.sampleTime
+            let prebuffer = Int64(Self.outputClockPrebufferSeconds * outputNode.format.sampleRate)
+            sampleTime = when.sampleTime - prebuffer
             anchor = when
         } else if anchor == nil {
             anchor = when

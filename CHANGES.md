@@ -1,5 +1,17 @@
 # HaishinKitFixSwfit — 改動說明
 
+## 2026.12.15 輸出時鐘加入 prebuffer lead（GMT+8）
+
+- `AudioMixerByMultiTrack` 的獨立輸出時鐘啟動時比來源 PTS 落後 40 ms，作為輸入 1024-frame 區塊抖動的 lead buffer。
+- 先前輸出時鐘沒有 lead：來源以 1024-frame 區塊交付，ring buffer 常在 0 附近，10 ms timer 偶爾在下一塊抵達前產生整段靜音（clock2 日誌 `mixed zero≈6%`）。
+- 本機 `swiftc -parse` 通過；仍需新測試包驗證 `mixed zero` 是否降至接近 0。
+
+## 2026.12.15 混音輸出 clone，避免後續 render 覆寫已交付 buffer（GMT+8）
+
+- `AudioMixerByMultiTrack.mix` 交付 delegate 的是 `OutputNode` 內部 buffer 的 clone；先前後續靜音 render 會覆寫測試或消費者保留的 buffer。
+- 修正獨立的 `test48000_2ch` 間歇失敗，沒有改測試期待值；`OutputNode` 重用 buffer 的生命週期契約改為消費者收到獨立快照。
+- `4d3cc325` 的 HaishinKit CI 全綠（macOS／iOS／TSan／RTC／RTMP）。
+
 ## 2026.12.14 雙軌音訊改用獨立輸出時鐘（GMT+8）
 
 - `AudioMixerByMultiTrack` 不再由任何一軌 callback 推進 `sampleTime`；任一有資料的 producer 只 append／resample／ring buffer，輸出由 host uptime 驅動的獨立 output clock 推進。
