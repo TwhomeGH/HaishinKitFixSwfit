@@ -75,6 +75,7 @@ final class VideoCodec {
     }
     /// Last frame rate pushed into the VT session (refresh throttle).
     private var lastPushedFrameRate: Double?
+    private var lastPushedKeyFrameRate: Double?
     /// 最近一次 VT NumberOfPendingFrames；僅供診斷，不參與節流決策以外的狀態。
     private(set) var pendingFrameCount: Int?
     private var lastPendingFrameSampleTime = Date.distantPast
@@ -101,20 +102,23 @@ final class VideoCodec {
     }
 
     /// Push the measured cadence into the VT session once it settles (session
-    /// is created on the first frame, before any delta is measurable). Only
-    /// when the user hasn't declared `expectedFrameRate`.
+    /// is created on the first frame, before any delta is measurable).
+    /// `expectedFrameRate` 是使用者宣告的 hint，會阻止覆寫 rate hint；但 keyframe
+    /// frame count 仍必須跟著實測幀率更新，否則 VFR／熱降頻會把固定 120 frames
+    /// 換算成 2.4 秒以上的 GOP。
     private func refreshMeasuredRateOptions() {
-        guard settings.expectedFrameRate == nil,
-              let measuredFrameRate, measuredFrameRate.isFinite, 0 < measuredFrameRate,
-              let session
-        else {
+        guard let measuredFrameRate, measuredFrameRate.isFinite, 0 < measuredFrameRate,
+              let session else { return }
+        if settings.expectedFrameRate == nil {
+            if lastPushedFrameRate.map({ abs(measuredFrameRate - $0) / $0 <= 0.1 }) != true {
+                lastPushedFrameRate = measuredFrameRate
+                _ = session.setOption(.init(key: .expectedFrameRate, value: measuredFrameRate as CFNumber))
+            }
+        }
+        if lastPushedKeyFrameRate.map({ abs(measuredFrameRate - $0) / $0 <= 0.1 }) == true {
             return
         }
-        if let last = lastPushedFrameRate, abs(measuredFrameRate - last) / last <= 0.1 {
-            return
-        }
-        lastPushedFrameRate = measuredFrameRate
-        _ = session.setOption(.init(key: .expectedFrameRate, value: measuredFrameRate as CFNumber))
+        lastPushedKeyFrameRate = measuredFrameRate
         for option in settings.makeKeyFrameIntervalOptions(measuredFrameRate: measuredFrameRate) {
             _ = session.setOption(option)
         }
@@ -138,6 +142,7 @@ final class VideoCodec {
         lastRawFramePTSSeconds = nil
         measuredFrameInterval = nil
         lastPushedFrameRate = nil
+        lastPushedKeyFrameRate = nil
         pendingFrameCount = nil
         lastPendingFrameSampleTime = .distantPast
     }
@@ -356,6 +361,7 @@ extension VideoCodec: Runner {
         lastRawFramePTSSeconds = nil
         measuredFrameInterval = nil
         lastPushedFrameRate = nil
+        lastPushedKeyFrameRate = nil
         pendingFrameCount = nil
         lastPendingFrameSampleTime = .distantPast
         onLog?("VideoSession event=stop")

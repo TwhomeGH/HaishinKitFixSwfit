@@ -111,8 +111,8 @@ import Testing
         #expect(readInt16(read).allSatisfy { $0 == 9 })
     }
 
-    @Test("大 PTS 缺口：重建時間軸且保留既有音訊")
-    func largeGapRebasesWithoutFillingSilence() throws {
+    @Test("大 PTS 缺口：丟棄 pre-gap 舊片段並從新時間軸重建")
+    func largeGapRebasesAndDiscardsStaleAudio() throws {
         let format = makeInt16Format()
         let ring = try #require(AudioRingBuffer(format, bufferCounts: 3))
         let (old, oldTime) = makeInt16Buffer(format, sampleTime: 0, fill: 3)
@@ -123,13 +123,30 @@ import Testing
         #expect(ring.skipInsertedSamples == 0)
         #expect(ring.gapRebaseCountValue == 1)
         #expect(ring.gapEvents.last?.mode == "rebase")
-        #expect(ring.counts == 2048)
+        #expect(ring.gapEvents.last?.bufferedAfter == 0)
+        #expect(ring.gapEvents.last?.droppedSamples == 1024)
+        #expect(ring.counts == 1024)
 
         let read = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1024))
         #expect(ring.render(1024, ioData: read.mutableAudioBufferList) == noErr)
-        #expect(readInt16(read).allSatisfy { $0 == 3 })
-        #expect(ring.render(1024, ioData: read.mutableAudioBufferList) == noErr)
         #expect(readInt16(read).allSatisfy { $0 == 9 })
+        #expect(ring.render(1024, ioData: read.mutableAudioBufferList) != noErr)
+    }
+
+    @Test("連續大缺口：只保留最新片段，不重播較早片段")
+    func consecutiveLargeGapsKeepOnlyLatestAudio() throws {
+        let format = makeInt16Format()
+        let ring = try #require(AudioRingBuffer(format, bufferCounts: 4))
+        for (index, when) in [0, 96_000, 192_000, 288_000].enumerated() {
+            let (pcm, time) = makeInt16Buffer(format, sampleTime: AVAudioFramePosition(when), fill: Int16(index + 1))
+            ring.append(pcm, when: time)
+        }
+
+        #expect(ring.gapRebaseCountValue == 3)
+        #expect(ring.counts == 1024)
+        let read = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1024))
+        #expect(ring.render(1024, ioData: read.mutableAudioBufferList) == noErr)
+        #expect(readInt16(read).allSatisfy { $0 == 4 })
     }
 
     @Test("小 PTS 缺口：仍以靜音橋接並記錄事件")

@@ -24,12 +24,13 @@ import VideoToolbox
         #expect(options.number(for: .maxKeyFrameInterval)?.int32Value == 90)
     }
 
-    @Test("預期幀率：幀數約束") func keyFrameIntervalOptions_expectedFrameRate() {
+    @Test("預期幀率：只作 hint，不換算固定幀數約束")
+    func keyFrameIntervalOptions_expectedFrameRateDoesNotFixFrameCount() {
         let settings = VideoCodecSettings(maxKeyFrameIntervalDuration: 2, expectedFrameRate: 23)
         let options = settings.makeKeyFrameIntervalOptions()
 
         #expect(options.number(for: .maxKeyFrameIntervalDuration)?.int32Value == 2)
-        #expect(options.number(for: .maxKeyFrameInterval)?.int32Value == 46)
+        #expect(options.value(for: .maxKeyFrameInterval) == nil)
     }
 
     @Test("frameInterval：幀數約束") func keyFrameIntervalOptions_frameInterval() {
@@ -41,12 +42,13 @@ import VideoToolbox
         #expect(options.number(for: .maxKeyFrameInterval)?.int32Value == 21)
     }
 
-    @Test("高預期幀率：幀數約束") func keyFrameIntervalOptions_highExpectedFrameRate() {
+    @Test("高預期幀率：VFR 下不產生固定 120 frames")
+    func keyFrameIntervalOptions_highExpectedFrameRateDoesNotCreateVFRGOP() {
         let settings = VideoCodecSettings(maxKeyFrameIntervalDuration: 2, expectedFrameRate: 60)
         let options = settings.makeKeyFrameIntervalOptions()
 
         #expect(options.number(for: .maxKeyFrameIntervalDuration)?.int32Value == 2)
-        #expect(options.number(for: .maxKeyFrameInterval)?.int32Value == 120)
+        #expect(options.value(for: .maxKeyFrameInterval) == nil)
     }
 
     @Test("duration 為 0：automatic，不送 keyframe options")

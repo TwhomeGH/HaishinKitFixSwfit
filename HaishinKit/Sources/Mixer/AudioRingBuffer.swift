@@ -104,9 +104,16 @@ final class AudioRingBuffer: @unchecked Sendable {
             forSeconds: AudioTimelinePolicy.zeroFillMaxSeconds, rate: inputFormat.sampleRate)))
 
         let mode: String
+        var discardedForGap = 0
         if gap > maximumZeroFill {
-            // 不用數秒靜音塞滿緩衝；直接採用新來源時間，讓仍在 queue 的
-            // 歷史音訊先被消費，而不是被 appendZeros 的 overflow 擠掉。
+            // 大缺口不能把 gap 前的舊 buffer 黏到新時間軸前重播；直接丟棄
+            // 過期的 pre-gap 片段並從新 PTS 重建，避免連續 rebase 後片段重複、
+            // 順序錯亂與持續斷續。
+            discardedForGap = max(0, storedSamples) + max(0, skip)
+            head = 0
+            tail = 0
+            skip = 0
+            storedSamples = 0
             sampleTime = targetSampleTime
             gapRebaseCount += 1
             mode = "rebase"
@@ -126,7 +133,7 @@ final class AudioRingBuffer: @unchecked Sendable {
             mode: mode,
             bufferedBefore: bufferedBefore,
             bufferedAfter: calculateCounts(),
-            droppedSamples: overflowDropped - droppedBefore)
+            droppedSamples: overflowDropped - droppedBefore + discardedForGap)
         gapEventsStorage.append(event)
         if gapEventsStorage.count > 8 {
             gapEventsStorage.removeFirst(gapEventsStorage.count - 8)

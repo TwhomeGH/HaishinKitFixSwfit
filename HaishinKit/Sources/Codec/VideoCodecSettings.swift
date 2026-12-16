@@ -425,10 +425,11 @@ public struct VideoCodecSettings: Codable, Sendable {
     }
 
     /// 幀數型 keyframe 約束的基準：
-    /// 1. `frameInterval`（用戶明確指定）→ `1/frameInterval`
-    /// 2. `expectedFrameRate`（用戶明確指定）→ 直接用
-    /// 3. `measuredFrameRate`（VideoCodec 從 sample buffer PTS 測量的真實幀率）→ 用測量值
-    /// 4. 以上皆無 → **不設幀數約束**（不再用 30fps 猜測；VFR 來源下幀數無意義，只靠 duration）
+    /// 1. `frameInterval`（用戶明確指定的固定幀率）→ `1/frameInterval`
+    /// 2. `measuredFrameRate`（從 sample buffer PTS 測量的真實幀率）→ 用測量值
+    /// 3. `expectedFrameRate` 只是 bitrate／VT hint，不拿來換算幀數；VFR／熱降頻時
+    ///    固定 60fps 會把 120 frames 拉成 2.4 秒。
+    /// 4. 以上皆無 → 不設幀數約束，只靠 duration。
     func makeKeyFrameIntervalOptions(measuredFrameRate: Double? = nil) -> Set<VTSessionOption> {
         let duration = effectiveMaxKeyFrameIntervalDuration
         var options = Set<VTSessionOption>()
@@ -462,8 +463,6 @@ public struct VideoCodecSettings: Codable, Sendable {
         let frameRate: Double
         if 0 < frameInterval {
             frameRate = 1.0 / frameInterval
-        } else if let expectedFrameRate {
-            frameRate = expectedFrameRate
         } else if let measuredFrameRate, measuredFrameRate.isFinite, 0 < measuredFrameRate {
             frameRate = measuredFrameRate
         } else {

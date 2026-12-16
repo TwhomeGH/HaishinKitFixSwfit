@@ -141,9 +141,11 @@ final class AudioMixerTrack<T: AudioMixerTrackDelegate> {
             case .rebaseForward:
                 timelineAudit.reset(reason: "sourceGap")
                 audioTime.reset()
+                audioConverter?.reset()
             case .resyncBackward:
                 timelineAudit.reset(reason: "sourceRegression")
                 audioTime.reset()
+                audioConverter?.reset()
             case .continuous, .zeroFillForward, .jitterBackward:
                 // 小缺口由 ring buffer 補零；小幅倒退視為抖動、保留既有時間軸，
                 // 避免 anchor 被清掉但 ring buffer 未重設而永久錯位。

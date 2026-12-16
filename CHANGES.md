@@ -1,5 +1,13 @@
 # HaishinKitFixSwfit — 改動說明
 
+## 2026.12.16 音訊大 gap rebase 丟棄舊片段；keyframe frame count 不再由 expectedFrameRate 換算（GMT+8）
+
+- `AudioRingBuffer` 的大 PTS gap rebase 原本只把 `sampleTime` 移到新 PTS、保留 gap 前 buffered samples；連續 rebase 會把舊片段黏到新片段前重播，造成背景停頓後音訊持續斷續／破損。現在 rebase 會清掉舊 `storedSamples`／`skip`，從新 PTS 乾淨重建；`GapEvent.droppedSamples` 計入被丟棄的 pre-gap 樣本。
+- `AudioMixerTrack.noteSourceTime` 在 forward rebase／backward resync 時同時重設 AVAudioConverter 狀態，避免轉換器殘留舊片段。
+- `VideoCodecSettings.makeKeyFrameIntervalOptions` 不再用 `expectedFrameRate` 換算 `MaxKeyFrameInterval`；`expectedFrameRate` 只作 VT bitrate／hint，frame count 只依明確 `frameInterval` 或實測幀率，避免 VFR／熱降頻時固定 120 frames 被拉成 2.4 秒 GOP。
+- `VideoCodec.refreshMeasuredRateOptions` 即使使用者指定了 `expectedFrameRate`，仍會隨實測幀率更新 keyframe frame count（但不覆寫使用者宣告的 VT expectedFrameRate hint）。
+- 更新 `AudioRingBufferTests`（rebase 丟棄 stale、連續 rebase 只留最新片段）與 `VideoCodecSettingsTests`（expectedFrameRate 不產生 frame count）。本機 `swiftc -parse` 通過；Apple 測試待 CI。
+
 ## 2026.12.15 輸出時鐘加入 prebuffer lead（GMT+8）
 
 - `AudioMixerByMultiTrack` 的獨立輸出時鐘啟動時比來源 PTS 落後 40 ms，作為輸入 1024-frame 區塊抖動的 lead buffer。
