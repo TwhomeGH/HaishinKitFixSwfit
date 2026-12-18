@@ -324,6 +324,33 @@ public actor RTMPStream {
     /// task group（即使 cancellation 尚未生效）無法再 append / encode 新資料。
     nonisolated private let videoOutputDiagnostics = VideoPipelineEventTracker()
     private var publishGeneration: UInt64 = 0
+    private var auditedVideoGeneration: UInt64?
+
+    private func auditFirstEncodedVideo(_ sample: CMSampleBuffer, format: CMFormatDescription) {
+        let codec = CMFormatDescriptionGetMediaSubType(format)
+        let hevc = codec == kCMVideoCodecType_HEVC
+        var sets = Set<Int>()
+        var count = 0
+        var length: Int32 = 0
+        var status: OSStatus = 0
+        if hevc || codec == kCMVideoCodecType_H264 {
+            let read = hevc ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex : CMVideoFormatDescriptionGetH264ParameterSetAtIndex
+            for index in 0..<64 {
+                var pointer: UnsafePointer<UInt8>?
+                var size = 0
+                status = read(format, index, &pointer, &size, &count, &length)
+                guard status == noErr, let pointer, size > (hevc ? 2 : 1) else { break }
+                sets.insert(hevc ? Int((pointer[0] >> 1) & 63) : Int(pointer[0] & 31))
+                if index + 1 >= count { break }
+            }
+        }
+        let generation = publishGeneration
+        let detail = "generation=\(generation) codecHex=\(String(codec, radix: 16)) bytes=\(CMSampleBufferGetTotalSampleSize(sample))" +
+            " pts=\(sample.presentationTimeStamp.seconds) keyFrame=\(!sample.isNotSync) ready=\(CMSampleBufferDataIsReady(sample))" +
+            " parameterSets=\(count) nalLengthBytes=\(length) parameterStatus=\(status)" +
+            " vps=\(hevc && sets.contains(32)) sps=\(sets.contains(hevc ? 33 : 7)) pps=\(sets.contains(hevc ? 34 : 8))"
+        Task { await connection?.log(.info, "First encoded video", detail: detail, always: true) }
+    }
     // 與 actor 的發布世代一起重設，永不持有壓縮媒體樣本。
     private var encodingTracker = RTMPEncodingTracker()
     private var lastVideoDiagnosticSnapshot: VideoPipelineSnapshot?
@@ -1208,6 +1235,10 @@ extension RTMPStream: _Stream {
                     return
                 }
                 encodingTracker.record(video: sampleBuffer)
+                if auditedVideoGeneration != publishGeneration, let format = sampleBuffer.formatDescription {
+                    auditedVideoGeneration = publishGeneration
+                    auditFirstEncodedVideo(sampleBuffer, format: format)
+                }
                 let isKeyFrame = !sampleBuffer.isNotSync
                 // 編碼格式變了（重新協商 / 換 session）等同 GOP 重新開始，必須重新等 keyframe。
                 if videoFormat != sampleBuffer.formatDescription { waitingForVideoKeyFrame = true }
@@ -1268,7 +1299,12 @@ extension RTMPStream: _Stream {
                             // 從「等 keyframe」恢復的第一顆已排入：記錄解碼邊界，便於
                             // 事後追蹤重連/恢復發生的時間點。
                             let generation = publishGeneration
-                            Task { await connection?.log(.info, "Video decode boundary queued", detail: "generation=\(generation) pts=\(decodeTimeStamp.seconds)", always: true) }
+                            let dimensions = sampleBuffer.formatDescription.map { CMVideoFormatDescriptionGetDimensions($0) }
+                            let dts = sampleBuffer.decodeTimeStamp.isValid ? String(sampleBuffer.decodeTimeStamp.seconds) : "unavailable"
+                            let detail = "generation=\(generation) pts=\(sampleBuffer.presentationTimeStamp.seconds) dts=\(dts)" +
+                                " keyFrame=\(isKeyFrame) size=\(dimensions?.width ?? 0)x\(dimensions?.height ?? 0)" +
+                                " payloadBytes=\(message.payload.count) dataReady=\(CMSampleBufferDataIsReady(sampleBuffer))"
+                            Task { await connection?.log(.info, "Video decode boundary queued", detail: detail, always: true) }
                         }
                     } else {
                         videoOutputDiagnostics.record(.videoQueueRejected)

@@ -314,7 +314,26 @@ public actor RTMPConnection: HaishinKit.NetworkConnection {
     /// 「連線輸出 epoch」：任何遺失（佇列滿 / consumer 終止）都會作廢整個 epoch，
     /// 使帶舊世代的 media 被拒絕。stream 送出前會記下此世代，重連後世代改變，
     /// 舊 stream 的恢復流程便無法誤傷新連線。
-    private var outputQueue = RTMPOutputQueue<Data>()
+    private var outputQueue = RTMPOutputQueue<(Data, FirstMediaSend.Kind?)>()
+    private var taggedAudio = false
+    private var taggedVideo = false
+
+    // 只標記第一筆編碼資料，略過 codec configuration 與交握。
+    private func firstMediaKind(_ message: some RTMPMessage) -> FirstMediaSend.Kind? {
+        if !taggedVideo, let video = message as? RTMPVideoMessage, video.payload.count >= 2 {
+            let coded = video.isExHeader
+                ? [RTMPVideoPacketType.codedFrames.rawValue, RTMPVideoPacketType.codedFramesX.rawValue].contains(video.packetType)
+                : video.packetType == RTMPAVCPacketType.nal.rawValue
+            if coded { taggedVideo = true; return .video }
+        }
+        if !taggedAudio, let audio = message as? RTMPAudioMessage, audio.payload.count >= 2 {
+            let coded = audio.codec == .exheader
+                ? (audio.payload[0] & 0x0f) == RTMPAudioPacketType.codedFrames.rawValue
+                : audio.codec == .aac && audio.payload[1] == RTMPAACPacketType.raw.rawValue
+            if coded { taggedAudio = true; return .audio }
+        }
+        return nil
+    }
     /// 目前連線輸出 epoch。重連/換 socket 前會遞增，讓失敗路徑無法沿用新連線。
     var outputGeneration: UInt64 { outputQueue.generation }
     private let authenticator = RTMPAuthenticator()
@@ -959,7 +978,8 @@ public actor RTMPConnection: HaishinKit.NetworkConnection {
         // 入列失敗（佇列滿 / 世代不符 / consumer 已終止）代表有訊息遺失。
         // RTMP 後續封包可能依賴前一則（type-1 header 依賴 type-0、P 幀依賴參考幀），
         // 因此不能只丟這一則，必須作廢整個 epoch 並關閉 transport。
-        guard outputQueue.enqueue(data, expectedGeneration: expectedGeneration) else {
+        let kind = firstMediaKind(message)
+        guard outputQueue.enqueue((data, kind), expectedGeneration: expectedGeneration) else {
             invalidateOutput(expectedGeneration: outputGeneration, reason: "connection output lost message (\(chunkStreamId))")
             return 0
         }
@@ -1004,12 +1024,14 @@ public actor RTMPConnection: HaishinKit.NetworkConnection {
     /// 寫入 socket 的位元組數（供 congestion 判斷）。
     private func startOutputConsumer(_ socket: RTMPSocket) {
         outputConsumerTask?.cancel()
+        taggedAudio = false
+        taggedVideo = false
         let stream = outputQueue.start()
         outputConsumerTask = Task {
-            for await data in stream {
+            for await (data, kind) in stream {
                 guard !Task.isCancelled else { break }
                 outputBacklogLock.withLock { outputBacklogBytes += data.count }
-                await socket.send(data)
+                await socket.send(data, firstMedia: kind)
                 outputBacklogLock.withLock { outputBacklogBytes -= data.count }
             }
         }

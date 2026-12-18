@@ -2,7 +2,27 @@ import Foundation
 import HaishinKit
 import Network
 
+struct FirstMediaSend: Sendable {
+    enum Kind: String, Sendable { case audio, video }
+    struct Marker: Sendable {
+        let kind: Kind
+        let endOffset: Int
+        let wireBytes: Int
+    }
+    private var pending: [Marker] = []
+
+    mutating func enqueue(_ kind: Kind, completed: Int, queued: Int, wireBytes: Int) {
+        pending.append(.init(kind: kind, endOffset: completed + queued, wireBytes: wireBytes))
+    }
+
+    mutating func popCompleted(_ bytes: Int) -> Marker? {
+        guard let first = pending.first, bytes >= first.endOffset else { return nil }
+        return pending.removeFirst()
+    }
+}
+
 final actor RTMPSocket {
+    private var pendingMedia = FirstMediaSend()
     static let defaultWindowSizeC = Int(UInt16.max)
     static let maxQueueBytesOut = 2 * 1024 * 1024
     /// 單次 NWConnection.send 的內容上限（Apple 對單一 content 的軟性限制）。
@@ -26,6 +46,13 @@ final actor RTMPSocket {
     /// 第一個終止原因，後續清理不覆蓋。
     private(set) var terminationReason: String?
     private var timeout: UInt64 = 15
+    private var connectStarted: TimeInterval = 0
+    private var connectPhase = "starting"
+
+    private var connectTiming: String {
+        let elapsed = Int((ProcessInfo.processInfo.systemUptime - connectStarted) * 1000)
+        return "lastState=\(connectPhase) elapsedMs=\(elapsed) timeoutSec=\(timeout)"
+    }
     private var connected = false
     private var windowSizeC = RTMPSocket.defaultWindowSizeC
     private var securityLevel: StreamSocketSecurityLevel = .none
@@ -176,6 +203,7 @@ final actor RTMPSocket {
         isSending = false
         totalBytesIn = 0
         totalBytesOut = 0
+        pendingMedia = FirstMediaSend()
         sendGeneration &+= 1
         failedBatchBytes = 0
         completedBatches = 0
@@ -196,17 +224,21 @@ final actor RTMPSocket {
 
             try await withCheckedThrowingContinuation { (checkedContinuation: CheckedContinuation<Void, Swift.Error>) in
                 self.continuation = checkedContinuation
+                connectStarted = ProcessInfo.processInfo.systemUptime
+                connectPhase = "starting"
+                let generation = sendGeneration
                 Task {
                     try? await Task.sleep(nanoseconds: timeout * 1_000_000_000)
-                    guard let continuation else {
+                    guard generation == sendGeneration, let continuation else {
                         return
                     }
+                    onLog?(.init(level: .error, message: "Socket connect timeout", detail: connectTiming, always: true))
                     continuation.resume(throwing: Error.connectionTimedOut)
                     self.continuation = nil
                     close()
                 }
                 connection.stateUpdateHandler = { state in
-                    Task { await self.stateDidChange(to: state) }
+                    Task { await self.stateDidChange(to: state, generation: generation) }
                 }
                 connection.viabilityUpdateHandler = { viability in
                     Task { await self.viabilityDidChange(to: viability) }
@@ -218,7 +250,7 @@ final actor RTMPSocket {
         }
     }
 
-    func send(_ data: Data) {
+    func send(_ data: Data, firstMedia: FirstMediaSend.Kind? = nil) {
         guard !data.isEmpty else {
             return
         }
@@ -244,6 +276,10 @@ final actor RTMPSocket {
         }
 
         sendQueue.append(data)
+        if let firstMedia {
+            // consume 在成功回呼才執行，totalBytes 已包含傳送中的資料。
+            pendingMedia.enqueue(firstMedia, completed: totalBytesOut, queued: sendQueue.totalBytes, wireBytes: data.count)
+        }
         backpressureSignal?.update(queueBytes: sendQueue.totalBytes)
         if !isSending {
             sendNextChunk()
@@ -375,20 +411,25 @@ final actor RTMPSocket {
         onLog = handler
     }
 
-    private func stateDidChange(to state: NWConnection.State) {
+    private func stateDidChange(to state: NWConnection.State, generation: UInt64) {
+        guard generation == sendGeneration else { return }
         switch state {
         case .ready:
+            connectPhase = "ready"
             logger.info("Connection is ready.")
-            onLog?(.init(level: .info, message: "Socket ready \(RTMPURL):\(RTMPPort)", detail: "totalBytesIn=\(totalBytesIn) totalBytesOut=\(totalBytesOut) buffer=\(sendQueue.totalBytes)", always: true))
+            onLog?(.init(level: .info, message: "Socket ready \(RTMPURL):\(RTMPPort)", detail: "totalBytesIn=\(totalBytesIn) totalBytesOut=\(totalBytesOut) buffer=\(sendQueue.totalBytes) \(connectTiming)", always: true))
             connected = true
             self.continuation?.resume()
             self.continuation = nil
         case .waiting(let error):
+            connectPhase = "waiting"
             logger.warn("Connection waiting:", error)
             onLog?(.init(level: .warn, message: "Socket waiting \(RTMPURL):\(RTMPPort)", detail: "\(error)", always: true))
         case .setup:
+            connectPhase = "setup"
             logger.debug("Connection is setting up.")
         case .preparing:
+            connectPhase = "preparing"
             logger.debug("Connection is preparing.")
         case .failed(let error):
             logger.warn("Connection failed:", error)
@@ -451,6 +492,10 @@ final actor RTMPSocket {
             return
         }
         totalBytesOut += size
+        while let marker = pendingMedia.popCompleted(totalBytesOut) {
+            onLog?(.init(level: .info, message: "Socket first media send completed",
+                         detail: "kind=\(marker.kind.rawValue) wireBytes=\(marker.wireBytes) endOffset=\(marker.endOffset) totalBytesOut=\(totalBytesOut)", always: true))
+        }
         completedBatches += 1
         sendQueue.consume(size)
         backpressureSignal?.update(queueBytes: sendQueue.totalBytes)
