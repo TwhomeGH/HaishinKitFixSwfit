@@ -301,12 +301,27 @@ public actor RTMPStream {
     // 最新影音輸出不是配對樣本，只用於觀測，不能據此改寫內容時間。
     private var audioBuffer: AVAudioCompressedBuffer?
     private var howToPublish: RTMPStream.HowToPublish = .live
+    private var responseTimeout: Task<Void, Never>?
     private var continuation: CheckedContinuation<RTMPResponse, any Swift.Error>? {
         didSet {
-            if continuation == nil {
+            // 舊 publish 的逾時不可結束重連後的新請求。
+            responseTimeout?.cancel()
+            guard continuation != nil else {
+                responseTimeout = nil
                 expectedResponse = nil
+                return
+            }
+            let delay = requestTimeout * 1_000_000
+            responseTimeout = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: delay) } catch { return }
+                await self?.expirePendingResponse()
             }
         }
+    }
+    private func expirePendingResponse() {
+        guard !Task.isCancelled else { return }
+        continuation?.resume(throwing: Error.requestTimedOut)
+        continuation = nil
     }
     private var dataTimestamps: [String: Date] = .init()
     private var audioTimestamp: RTMPTimestamp<AVAudioTime> = .init()
@@ -471,14 +486,7 @@ public actor RTMPStream {
                 expectedResponse = Code.playStart
                 self.continuation?.resume(throwing: Error.invalidState)
                 self.continuation = continuation
-                Task {
-                    await incoming.startRunning()
-                    try? await Task.sleep(nanoseconds: requestTimeout * 1_000_000)
-                    self.continuation.map {
-                        $0.resume(throwing: Error.requestTimedOut)
-                    }
-                    self.continuation = nil
-                }
+                Task { await incoming.startRunning() }
                 doOutput(.zero, chunkStreamId: .command, message: RTMPCommandMessage(
                     streamId: id,
                     transactionId: 0,
@@ -534,6 +542,7 @@ public actor RTMPStream {
                 try await createStream()
                 await connection?.log(.debug, "publish: stream created id=\(id)")
             }
+            try Task.checkCancellation()
             audioFormat = nil
             videoFormat = nil
             // 重設 keyframe 等待：session 開場必須等到一顆已送出的 IDR 才放行 P 幀。
@@ -549,17 +558,12 @@ public actor RTMPStream {
             outgoing.startRunning()
             readyState = .publishing
             await connection?.beginStartupDiagnostics()
+            try Task.checkCancellation()
+            guard readyState == .publishing else { throw Error.invalidState }
             let response = try await withCheckedThrowingContinuation { continuation in
                 expectedResponse = Code.publishStart
                 self.continuation?.resume(throwing: Error.invalidState)
                 self.continuation = continuation
-                Task {
-                    try? await Task.sleep(nanoseconds: requestTimeout * 1_000_000)
-                    self.continuation.map {
-                        $0.resume(throwing: Error.requestTimedOut)
-                    }
-                    self.continuation = nil
-                }
                 doOutput(.zero, chunkStreamId: .command, message: RTMPCommandMessage(
                     streamId: id,
                     transactionId: 0,
@@ -571,6 +575,8 @@ public actor RTMPStream {
                 Task { await connection?.log(.debug, "publish: command sent, waiting for response") }
             }
             await connection?.log(.debug, "publish: response received, starting publish tasks", always: true)
+            try Task.checkCancellation()
+            guard readyState == .publishing else { throw Error.invalidState }
             sendMetadataIfNeeded()
             startPublishTasks()
             return response
@@ -603,14 +609,7 @@ public actor RTMPStream {
             default:
                 break
             }
-            Task {
-                await incoming.stopRunning()
-                try? await Task.sleep(nanoseconds: requestTimeout * 1_000_000)
-                self.continuation.map {
-                    $0.resume(throwing: Error.requestTimedOut)
-                }
-                self.continuation = nil
-            }
+            Task { await incoming.stopRunning() }
             doOutput(.zero, chunkStreamId: .command, message: RTMPCommandMessage(
                 streamId: id,
                 transactionId: 0,
@@ -698,13 +697,6 @@ public actor RTMPStream {
             expectedResponse = isPaused ? Code.pauseNotify : Code.unpauseNotify
             self.continuation?.resume(throwing: Error.invalidState)
             self.continuation = continuation
-            Task {
-                try? await Task.sleep(nanoseconds: requestTimeout * 1_000_000)
-                self.continuation.map {
-                    $0.resume(throwing: Error.requestTimedOut)
-                }
-                self.continuation = nil
-            }
             doOutput(.zero, chunkStreamId: .command, message: RTMPCommandMessage(
                 streamId: id,
                 transactionId: 0,
@@ -808,8 +800,10 @@ public actor RTMPStream {
         }
         var lastError: any Swift.Error = Error.invalidState
         for attempt in 1...retryCount {
+            try Task.checkCancellation()
             do {
                 let response = try await connection?.call("createStream")
+                try Task.checkCancellation()
                 guard let first = response?.arguments.first as? Double else {
                     await connection?.log(.error, "createStream: missing stream id (attempt \(attempt)/\(retryCount))", detail: "arguments=\(response?.arguments.count ?? 0)")
                     lastError = RTMPConnection.Error.requestTimedOut
@@ -821,9 +815,11 @@ public actor RTMPStream {
                 return
             } catch {
                 lastError = error
+                try Task.checkCancellation()
+                if case RTMPConnection.Error.requestFailed = error { throw error }
                 await connection?.log(.error, "createStream: failed (attempt \(attempt)/\(retryCount))", detail: "\(error)")
                 if attempt < retryCount {
-                    try? await Task.sleep(nanoseconds: RTMPStream.createStreamRetryDelayNanos)
+                    try await Task.sleep(nanoseconds: RTMPStream.createStreamRetryDelayNanos)
                 }
             }
         }

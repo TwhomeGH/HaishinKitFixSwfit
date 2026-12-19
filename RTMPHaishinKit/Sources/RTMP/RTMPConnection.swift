@@ -2,6 +2,7 @@ import AVFoundation
 import Combine
 import Foundation
 import HaishinKit
+import Network
 
 /// File-level constant to avoid lazy static init recursion on cooperative thread.
 private let kRTMPSupportedProtocols: Set<String> = ["rtmp", "rtmps"]
@@ -355,6 +356,9 @@ public actor RTMPConnection: HaishinKit.NetworkConnection {
     private var reconnectAttempts = 0
     private var isReconnecting = false
     private var reconnectionTask: Task<Void, Never>?
+    private var initialConnect: Task<RTMPResponse, Swift.Error>?
+    private var initialID: UUID?
+    private var stopGeneration: UInt64 = 0
     /// Monotonic token identifying the current connect attempt. A connect
     /// timeout timer captures the value and only fires if it still matches, so
     /// a stale timer from a previous attempt can never tear down a newer one.
@@ -535,6 +539,11 @@ public actor RTMPConnection: HaishinKit.NetworkConnection {
     /// Enable or disable auto-reconnect.
     public func setReconnectEnabled(_ enabled: Bool) {
         isReconnectEnabled = enabled
+        if !enabled {
+            stopGeneration &+= 1
+            reconnectionTask?.cancel()
+            if reconnectAttempts > 0 { initialConnect?.cancel() }
+        }
     }
 
     /// Set the reconnection state callback.
@@ -543,9 +552,11 @@ public actor RTMPConnection: HaishinKit.NetworkConnection {
         onReconnectStateChanged = handler
     }
 
-    /// Creates a two-way connection to an application on RTMP Server.
+    /// 首次連線的暫時性失敗在這裡等待重試。成功仍由呼叫端首次 publish；
+    /// .succeeded / .exhausted 僅供已建立連線的背景恢復流程使用。
     public func connect(_ command: String, arguments: (any Sendable)?...) async throws -> RTMPResponse {
-        guard state.canTransition(to: .connecting) else {
+        guard !isClosing, initialConnect == nil, reconnectionTask == nil, !isReconnecting,
+              state.canTransition(to: .connecting) else {
             throw Error.invalidState
         }
         guard let uri = URL(string: command), let scheme = uri.scheme, uri.host != nil, kRTMPSupportedProtocols.contains(scheme) else {
@@ -558,18 +569,83 @@ public actor RTMPConnection: HaishinKit.NetworkConnection {
         reconnectAttempts = 0
         reconnectionTask?.cancel()
         reconnectionTask = nil
-        do {
-            return try await performConnect(command, arguments: arguments)
-        } catch {
-            if isReconnectEnabled {
-                let task = Task { await self.startReconnection() }
-                reconnectionTask = task
+        try Task.checkCancellation()
+        let id = UUID()
+        initialID = id
+        let task = Task {
+            try await self.connectUntilReady { connection in
+                try await connection.performConnect(command, arguments: arguments)
             }
+        }
+        initialConnect = task
+        defer { initialConnect = nil; initialID = nil }
+        do {
+            return try await withTaskCancellationHandler {
+                let result = try await task.value
+                try Task.checkCancellation()
+                guard connected, !isClosing else { throw Error.socketErrorOccurred(nil) }
+                return result
+            } onCancel: {
+                task.cancel()
+                Task { await self.cancelInitialConnect(id) }
+            }
+        } catch {
+            if Task.isCancelled { await cancelInitialConnect(id) }
             throw error
         }
     }
 
+    private func cancelInitialConnect(_ id: UUID) async {
+        guard initialID == id else { return }
+        try? await close()
+    }
+
+    static func canRetryConnect(_ error: any Swift.Error) -> Bool {
+        switch error {
+        case RTMPSocket.Error.connectionTimedOut, RTMPSocket.Error.endOfStream,
+             Error.requestTimedOut, Error.connectionTimedOut:
+            return true
+        case let RTMPSocket.Error.connectionNotEstablished(cause):
+            return cause.map { canRetryConnect($0) } ?? false
+        case let Error.socketErrorOccurred(cause):
+            return cause.map { canRetryConnect($0) } ?? false
+        case let NWError.posix(code):
+            return [.ETIMEDOUT, .ECONNRESET, .ECONNABORTED, .ECONNREFUSED,
+                    .ENETDOWN, .ENETUNREACH, .EHOSTUNREACH, .ENETRESET, .EPIPE].contains(code)
+        case NWError.dns:
+            return true
+        default:
+            return false
+        }
+    }
+
+    func connectUntilReady(_ attempt: @Sendable (isolated RTMPConnection) async throws -> RTMPResponse) async throws -> RTMPResponse {
+        while true {
+            try Task.checkCancellation()
+            do {
+                let response = try await attempt(self)
+                try Task.checkCancellation()
+                reconnectAttempts = 0
+                return response
+            } catch {
+                try Task.checkCancellation()
+                guard isReconnectEnabled, Self.canRetryConnect(error) else { throw error }
+                if reconnectAttempts > 0 { await onReconnectStateChanged?(.failed(error)) }
+                try Task.checkCancellation()
+                guard isReconnectEnabled else { throw CancellationError() }
+                guard reconnectAttempts < maxReconnectAttempts else { throw error }
+                reconnectAttempts += 1
+                let delay = min(reconnectBaseDelay << (reconnectAttempts - 1), reconnectMaxDelay)
+                log(.info, "Initial connect retry", detail: "attempt=\(reconnectAttempts)/\(maxReconnectAttempts) delaySec=\(delay)", always: true)
+                await onReconnectStateChanged?(.started(attempt: reconnectAttempts, maxAttempts: maxReconnectAttempts))
+                try await Task.sleep(nanoseconds: delay * 1_000_000_000)
+                guard isReconnectEnabled else { throw CancellationError() }
+            }
+        }
+    }
+
     private func performConnect(_ command: String, arguments: [(any Sendable)?]) async throws -> RTMPResponse {
+        try Task.checkCancellation()
         guard let uri = URL(string: command), let host = uri.host else {
             throw Error.unsupportedCommand(command)
         }
@@ -622,16 +698,29 @@ public actor RTMPConnection: HaishinKit.NetworkConnection {
         guard let socket, let networkMonitor else {
             throw Error.invalidState
         }
+        try Task.checkCancellation()
         startOutputConsumer(socket)
         do {
             let result: RTMPResponse = try await withCheckedThrowingContinuation { continutation in
                 // '[self]' 明示捕獲，避免 Xcode 27 的 #ImplicitStrongCapture 警告
                 // （外層隱式強捕獲 self、內層 timeout Task 弱捕獲，兩者不一致）。
                 Task { [self] in
+                    guard generation == connectGeneration, !isClosing, state == .connecting else {
+                        continutation.resume(throwing: CancellationError())
+                        return
+                    }
                     do {
                         log(.info, "TCP connecting", detail: "\(host):\(uri.port ?? (secure ? Self.defaultSecurePort : Self.defaultPort))", always: true)
                         try await socket.connect(host, port: uri.port ?? (secure ? Self.defaultSecurePort : Self.defaultPort))
+                        guard generation == connectGeneration, !isClosing, state == .connecting else {
+                            continutation.resume(throwing: CancellationError())
+                            return
+                        }
                     } catch {
+                        guard generation == connectGeneration, !isClosing, state == .connecting else {
+                            continutation.resume(throwing: CancellationError())
+                            return
+                        }
                         log(.error, "TCP connect failed", detail: "\(error)", always: true)
                         state = .error
                         continutation.resume(throwing: error)
@@ -641,6 +730,10 @@ public actor RTMPConnection: HaishinKit.NetworkConnection {
                         log(.info, "TCP connected, sending C0C1", always: true)
                         state = .versionSent
                         await socket.send(handshake.c0c1packet)
+                        guard generation == connectGeneration, !isClosing, state == .versionSent else {
+                            continutation.resume(throwing: CancellationError())
+                            return
+                        }
                         operations[Self.connectTransactionId] = continutation
                         // 分階段逾時：從等 S0S1 開始武裝，後續在 listen 的每次狀態
                         // 前進重裝（等 S2、等 connect 回應）。比單一整體逾時更能
@@ -654,21 +747,11 @@ public actor RTMPConnection: HaishinKit.NetworkConnection {
                         let endReason = await socket.terminationReason ?? "unknown"
                         log(.warn, "Receive loop ended", detail: "generation=\(generation) reason=\(endReason)", always: true)
                         guard !isClosing, endReason != "localClose" else { return }
-                        if isReconnectEnabled, state == .connected || state == .handshakeDone {
-                            try? await close(reason: "recvLoopEnded")
-                            await startReconnection()
-                        } else {
-                            try? await close(reason: "recvLoopEnded")
-                        }
+                        await handleReceiveLoss("recvLoopEnded")
                     } catch {
                         guard generation == connectGeneration, !isClosing else { return }
                         log(.error, "Socket recv loop ended with error", detail: "\(error)", always: true)
-                        if isReconnectEnabled, state == .connected || state == .handshakeDone {
-                            try? await close(reason: "recvLoopError")
-                            await startReconnection()
-                        } else {
-                            try? await close(reason: "recvLoopError")
-                        }
+                        await handleReceiveLoss("recvLoopError")
                     }
                 }
             }
@@ -806,8 +889,17 @@ public actor RTMPConnection: HaishinKit.NetworkConnection {
         for (csid, header) in chunks.sorted(by: { $0.key < $1.key }).prefix(16) {
             logConnectDiagnostic("pending chunk", detail: "csid=\(csid) type=\(header.messageTypeId) stream=\(header.messageStreamId) received=\(header.receivedPayloadBytes) expected=\(header.messageLength)", force: true)
         }
+        try? await closeTransport(reason: "stageTimeout")
         operation.resume(throwing: Error.requestTimedOut)
-        try? await close(reason: "stageTimeout")
+    }
+
+    private func handleReceiveLoss(_ reason: String) async {
+        let epoch = stopGeneration
+        let resume = connected && initialConnect == nil && isReconnectEnabled
+        try? await closeTransport(reason: reason)
+        guard resume, epoch == stopGeneration, isReconnectEnabled, !isReconnecting,
+              reconnectionTask == nil, state == .disconnected else { return }
+        reconnectionTask = Task { await self.startReconnection() }
     }
 
     private func startReconnection() async {
@@ -832,25 +924,41 @@ public actor RTMPConnection: HaishinKit.NetworkConnection {
             } catch {
                 return
             }
-            guard !Task.isCancelled else {
+            guard !Task.isCancelled, isReconnectEnabled else {
                 return
             }
             do {
                 _ = try await performConnect(command, arguments: arguments)
+                try Task.checkCancellation()
                 for stream in streams {
+                    try Task.checkCancellation()
                     await stream.dispatch(.reset)
+                    try Task.checkCancellation()
                     try await stream.createStream()
+                    try Task.checkCancellation()
                     try await stream.resumePublishing()
                 }
+                guard !Task.isCancelled, isReconnectEnabled else { return }
+                guard connected else { throw Error.socketErrorOccurred(nil) }
                 log(.info, "Reconnect succeeded", detail: "attempt \(reconnectAttempts)/\(maxReconnectAttempts)", always: true)
                 scheduleReconnectBudgetReset()
                 await onReconnectStateChanged?(.succeeded)
+                // 通知消費端期間可能再次斷線，此時接收迴圈不會另建重連工作。
+                if state == .disconnected { continue }
                 return
             } catch {
+                guard !Task.isCancelled, isReconnectEnabled else { return }
                 log(.warn, "Reconnect attempt failed", detail: "attempt \(reconnectAttempts)/\(maxReconnectAttempts) error=\(error)", always: true)
                 await onReconnectStateChanged?(.failed(error))
+                if case Error.requestFailed = error { break }
+                if case RTMPStream.Error.requestFailed = error { break }
+                // createStream 或續播失敗時 TCP 仍可能存活。先結束舊世代再重試。
+                if connected && !Task.isCancelled {
+                    try? await closeTransport(reason: "resumeFailed")
+                }
             }
         }
+        guard !Task.isCancelled, isReconnectEnabled else { return }
         log(.error, "Reconnect exhausted", detail: "attempts=\(reconnectAttempts)/\(maxReconnectAttempts)", always: true)
         await onReconnectStateChanged?(.exhausted)
     }
@@ -884,6 +992,14 @@ public actor RTMPConnection: HaishinKit.NetworkConnection {
     /// `external`＝呼叫端主動、`serverClose`＝伺服器送 close 命令、
     /// `stageTimeout`／`recvLoop*`／`protocolError*`＝內部偵測到問題。
     public func close(reason: String) async throws {
+        // 即使暫時沒有 socket，外部停止也必須取消退避中的任務。
+        stopGeneration &+= 1
+        initialConnect?.cancel()
+        reconnectionTask?.cancel()
+        try await closeTransport(reason: reason)
+    }
+
+    private func closeTransport(reason: String) async throws {
         guard !isClosing, state != .disconnected else { return }
         isClosing = true
         defer { isClosing = false }
@@ -895,8 +1011,6 @@ public actor RTMPConnection: HaishinKit.NetworkConnection {
 
         unregisterLoggerForwarding()
         log(.info, "Close requested, state=\(state) reason=\(reason)", always: true)
-        reconnectionTask?.cancel()
-        reconnectionTask = nil
         stopKeepAlive()
         uri = nil
         for stream in streams {
@@ -1052,7 +1166,7 @@ public actor RTMPConnection: HaishinKit.NetworkConnection {
                     return
                 }
                 guard handshake.s0Version >= 3 else {
-                    try await close(reason: "protocolError.s0")
+                    try await closeTransport(reason: "protocolError.s0")
                     log(.error, "S0 version mismatch", detail: "got \(handshake.s0Version)", always: true)
                     throw Error.requestFailed(response: .init(status: .init(code: Code.connectFailed.rawValue, level: "error", description: "Unsupported RTMP protocol version: \(handshake.s0Version)")))
                 }
@@ -1068,7 +1182,7 @@ public actor RTMPConnection: HaishinKit.NetworkConnection {
                 }
                 state = .handshakeDone
                 guard let message = makeConnectionMessage() else {
-                    try await close(reason: "protocolError.connectMessage")
+                    try await closeTransport(reason: "protocolError.connectMessage")
                     return
                 }
                 await networkMonitor?.startRunning()
@@ -1112,7 +1226,7 @@ public actor RTMPConnection: HaishinKit.NetworkConnection {
                     if messageHeader.messageTypeId == 1, messageHeader.receivedPayloadBytes == messageHeader.messageLength {
                         guard messageHeader.messageLength == 4 else {
                             log(.error, "Invalid Set Chunk Size length", detail: "bytes=\(messageHeader.messageLength)", always: true)
-                            try await close(reason: "protocolError.chunkSizeLength")
+                            try await closeTransport(reason: "protocolError.chunkSizeLength")
                             return
                         }
                         let wire = messageHeader.payload.map { String(format: "%02X", $0) }.joined()
@@ -1133,7 +1247,7 @@ public actor RTMPConnection: HaishinKit.NetworkConnection {
         } catch RTMPChunkError.unknowChunkType(let value) {
             logger.error("Received unknow chunk type =", value)
             log(.error, "Unknown chunk type", detail: "\(value)")
-            try await close(reason: "protocolError.chunkType")
+            try await closeTransport(reason: "protocolError.chunkType")
         } catch RTMPChunkError.bufferUnderflow {
             log(.trace, "Buffer underflow, waiting for more data", detail: "position=\(rollbackPosition) remaining=\(inputBuffer.remaining)")
             inputBuffer.position = rollbackPosition
@@ -1230,7 +1344,7 @@ public actor RTMPConnection: HaishinKit.NetworkConnection {
                 guard message.size > 0, message.size <= UInt32(RTMPChunkBuffer.defaultMaxBufferSize) else {
                     // 不可悄悄更改對端分塊規則，否則後續 continuation header 會被當成 payload。
                     log(.error, "Unsupported Set Chunk Size", detail: "announced=\(message.size) supportedMax=\(RTMPChunkBuffer.defaultMaxBufferSize)", always: true)
-                    try? await close(reason: "protocolError.chunkSize")
+                    try? await closeTransport(reason: "protocolError.chunkSize")
                     return
                 }
                 chunkSizeC = Int(message.size)
@@ -1253,7 +1367,7 @@ public actor RTMPConnection: HaishinKit.NetworkConnection {
                     log(.trace, "No responder", detail: "cmd=\(message.commandName) txn=\(message.transactionId)")
                     switch message.commandName {
                     case "close":
-                        try? await close(reason: "serverClose")
+                        try? await closeTransport(reason: "serverClose")
                     default:
                         break
                     }
