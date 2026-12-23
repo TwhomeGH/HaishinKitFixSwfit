@@ -4,9 +4,12 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -59,12 +62,105 @@ def test_failure_reported(text):
                 or ("Test Case '" in text and " failed" in text))
 
 
+def probe(command):
+    """限時唯讀查詢。不可將完整的 top 或其他模擬器清單寫進日誌。"""
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=5,
+                                env={**os.environ, "LC_ALL": "C"}, check=True)
+        return result.stdout, "ok"
+    except subprocess.TimeoutExpired:
+        return "", "timeout"
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return "", "unavailable"
+
+
+def runner_snapshot(folder, udid, stop):
+    sample = {"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "logicalCPUs": os.cpu_count(), "cpuBusyPct": None, "diskFreeGiB": None,
+              "pressureLevelRaw": None, "deviceState": None}
+    try:
+        sample["diskFreeGiB"] = round(shutil.disk_usage(folder).free / 2**30, 2)
+    except OSError:
+        pass
+    # top 的第二筆涵蓋一秒取樣區間；不以系統負載平均值替代 CPU 使用率。
+    cpu, _ = probe(["/usr/bin/top", "-l", "2", "-s", "1", "-n", "0"])
+    idle = re.findall(r"CPU usage:.*?(\d+(?:\.\d+)?)% idle", cpu)
+    if len(idle) >= 2 and 0 <= float(idle[-1]) <= 100:
+        sample["cpuBusyPct"] = round(100 - float(idle[-1]), 2)
+    pressure, _ = probe(["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"])
+    if pressure.strip().isdigit():
+        sample["pressureLevelRaw"] = int(pressure.strip())
+    if stop.is_set():
+        return None
+    start = time.monotonic()
+    devices, status = probe(["xcrun", "simctl", "list", "devices", "--json"])
+    sample["simctlMs"] = round((time.monotonic() - start) * 1000)
+    sample["simctl"] = status
+    if status == "ok":
+        try:
+            groups = json.loads(devices)["devices"].values()
+            sample["deviceState"] = next((d.get("state") for group in groups
+                                           for d in group if d.get("udid") == udid), None)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            sample["simctl"] = "invalid-json"
+    return sample
+
+
+def monitor_runner(stop, log, stage, udid):
+    while not stop.is_set():
+        started = time.monotonic()
+        try:
+            sample = runner_snapshot(log.parent, udid, stop)
+            if sample is None or stop.is_set():
+                return
+            sample.update(stage=stage, attempt=log.parent.name)
+            line = json.dumps(sample, separators=(",", ":"))
+            print(f"[CI health] {line}", flush=True)
+            with log.with_name("runner-health.log").open("a", encoding="utf-8") as output:
+                output.write(line + "\n")
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"[CI health] unavailable={type(error).__name__}", flush=True)
+        stop.wait(max(1, 60 - (time.monotonic() - started)))
+
+
+def report_progress(log, started, previous, changed, now, timeout):
+    """只讀新輸出的最後 8 KiB，不將 simctl JSON 或完整命令印到 Actions。"""
+    size = log.stat().st_size
+    delta = size - previous
+    if delta:
+        changed = now
+    print(f"[CI progress] {log.parent.name}/{log.name} elapsed={now-started:.0f}s "
+          f"limit={timeout}s bytes={size} delta={delta:+d} quiet={now-changed:.0f}s", flush=True)
+    if delta > 0 and log.name in ("build.log", "test.log"):
+        with log.open("rb") as source:
+            source.seek(max(previous, size - 8192))
+            lines = source.read(8192).decode("utf-8", errors="replace").splitlines()
+        markers = ("Test Case ", "Test Suite ", "Test session", "Testing ", "SwiftCompile ",
+                   "CompileSwift ", "SwiftEmitModule ", "Ld ", "✔", "✘", "◇", "error:")
+        recent = [line.strip() for line in lines if line.strip().startswith(markers)
+                  or ": error:" in line]
+        for line in recent[-3:]:
+            print(f"[CI recent] {line[:300]}", flush=True)
+    return size, changed
+
+
 def run(command, timeout, log):
     """有界執行並保存完整輸出；逾時終止該命令程序群，不影響其他 job。"""
     with log.open("w", encoding="utf-8") as output:
         process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+        stop = threading.Event()
         try:
-            deadline = time.monotonic() + timeout
+            started = changed = time.monotonic()
+            deadline = started + timeout
+            if sys.platform == "darwin" and command[0] == "xcodebuild":
+                destination = next((str(arg) for arg in command if str(arg).startswith("platform=iOS Simulator,id=")), "")
+                if destination:
+                    try:
+                        threading.Thread(target=monitor_runner, daemon=True,
+                                         args=(stop, log, command[1], destination.split("id=", 1)[1])).start()
+                    except RuntimeError:
+                        print("[CI health] monitor unavailable", flush=True)
+            previous = 0
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -72,7 +168,7 @@ def run(command, timeout, log):
                 try:
                     return process.wait(timeout=min(30, remaining))
                 except subprocess.TimeoutExpired:
-                    print(f"[CI progress] {log.name}: running; log bytes={log.stat().st_size}", flush=True)
+                    previous, changed = report_progress(log, started, previous, changed, time.monotonic(), timeout)
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGTERM)
             try:
@@ -82,6 +178,8 @@ def run(command, timeout, log):
                 process.wait()
             output.write("\n[Runner infrastructure] command timed out\n")
             return 124
+        finally:
+            stop.set()
 
 
 class StageFailure(RuntimeError):
@@ -95,6 +193,7 @@ class StageFailure(RuntimeError):
 def stage_run(command, timeout, log):
     """保存每階段耗時與退出碼；中繼資料獨立保存，不污染 simctl JSON。"""
     started = time.monotonic()
+    print(f"[CI begin] {log.parent.name}/{log.name} limit={timeout}s", flush=True)
     try:
         code = run(command, timeout, log)
     except (OSError, subprocess.SubprocessError) as error:
@@ -104,7 +203,12 @@ def stage_run(command, timeout, log):
     result = {"stage": log.stem, "exit": code,
               "elapsedSeconds": round(time.monotonic() - started, 3), "limitSeconds": timeout}
     log.with_name(log.name + ".status.json").write_text(json.dumps(result), encoding="utf-8")
-    print(f"[CI stage] {result}", flush=True)
+    print(f"[CI stage] {log.parent.name} {result}", flush=True)
+    if code and log.name in ("build.log", "test.log"):
+        with log.open("rb") as source:
+            source.seek(max(0, log.stat().st_size - 8192))
+            for line in source.read(8192).decode("utf-8", errors="replace").splitlines()[-12:]:
+                print(f"[CI failure] {line[:300]}", flush=True)
     return code
 
 
@@ -220,7 +324,8 @@ def main():
                     tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]
                     text += f"\n[CI diagnostic] {filename}\n" + ("\n".join(tail) or "(no output)") + "\n"
         final_log.write_text(text, encoding="utf-8")
-        print(text, flush=True)
+        print(f"[CI attempt] attempt={attempt} exit={status} stage={failed_stage or stage} "
+              f"serviceResponsive={service_ok} log={final_log}", flush=True)
         attempts.append(f"- Attempt {attempt}: device={device_label}; exit={status}; stage={failed_stage or stage}; serviceResponsive={service_ok}; artifacts: attempt-{attempt}/")
         (args.output / "attempts.md").write_text("\n".join(attempts) + "\n", encoding="utf-8")
         if status == 0 or attempt == 2 or not service_ok or not (failed_stage in ("boot", "bootstatus") or retryable(text) or (status == 124 and built)):

@@ -190,6 +190,31 @@ jobs:
           python3 .github/scripts/run_ios_tests.py RTCHaishinKitTests .build/rtc-test-results \
             2>&1 | bash .github/scripts/colorize-test-log.sh
           status=${PIPESTATUS[0]}
+          echo "${status}" > .build/rtc-test-results/exit-code || echo "::warning::Cannot save test exit code"
+          exit "${status}"
+
+      - name: Save rtc iOS logs before summaries
+        if: always()
+        timeout-minutes: 2
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: rtc-ios-early-logs-${{ github.run_attempt }}
+          path: |
+            .build/rtc-test-results/exit-code
+            .build/rtc-test-results/attempts.md
+            .build/rtc-test-results/attempt-*/*.log
+            .build/rtc-test-results/attempt-*/*.status.json
+          compression-level: 1
+          if-no-files-found: warn
+
+      - name: Summarize RTCHaishinKit results
+        if: always()
+        timeout-minutes: 2
+        continue-on-error: true
+        shell: bash
+        run: |
+          status="$(cat .build/rtc-test-results/exit-code 2>/dev/null || echo 1)"
           if [ "${status}" -eq 0 ]; then
             echo "- PASS: RTCHaishinKit iOS test suite" >> .build/rtc-test-results/summary.md
           else
@@ -201,13 +226,6 @@ jobs:
               grep -n -E "Test Case '-\\[.*\\]' failed|failed:|Failure|Issue recorded|Test Suite .* failed|Failing tests:" .build/rtc-test-results/ios-tests.log | head -n 120 || true
             } >> .build/rtc-test-results/failures.md
           fi
-          echo "${status}" > .build/rtc-test-results/exit-code
-          exit "${status}"
-
-      - name: Summarize RTCHaishinKit results
-        if: always()
-        shell: bash
-        run: |
           build_exit="$(cat .build/rtc-test-results/build-exit-code 2>/dev/null || echo missing)"
           build_log=".build/rtc-test-results/rtc-macos-build.log"
           infra_blocked=0
@@ -293,6 +311,40 @@ jobs:
         shell: bash
         run: |
           set +e
+          mkdir -p .build/test-results
+          scheme="HaishinKit-Package"
+          test_target="RTMPHaishinKitTests"
+          : > .build/test-results/summary.md
+          : > .build/test-results/failures.md
+          echo "Running ${test_target} with ${scheme} on iOS Simulator"
+          python3 .github/scripts/run_ios_tests.py "${test_target}" .build/test-results \
+            2>&1 | bash .github/scripts/colorize-test-log.sh
+          status=${PIPESTATUS[0]}
+          echo "${status}" > .build/test-results/exit-code || echo "::warning::Cannot save test exit code"
+          exit "${status}"
+
+      - name: Save rtmp iOS logs before summaries
+        if: always()
+        timeout-minutes: 2
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: rtmp-ios-early-logs-${{ github.run_attempt }}
+          path: |
+            .build/test-results/exit-code
+            .build/test-results/attempts.md
+            .build/test-results/attempt-*/*.log
+            .build/test-results/attempt-*/*.status.json
+          compression-level: 1
+          if-no-files-found: warn
+
+      - name: Extract RTMP failed tests
+        if: always()
+        timeout-minutes: 1
+        continue-on-error: true
+        shell: bash
+        run: |
+          status="$(cat .build/test-results/exit-code 2>/dev/null || echo 1)"
           logger_info() {
             printf '\033[36m[info]\033[0m %s\n' "$1"
             echo "::notice title=Swift Tests::$1"
@@ -307,25 +359,14 @@ jobs:
           extract_errors() {
             grep -n -E "^error:|^fatal error:|^/.+:[0-9]+:[0-9]+: error:|No such module|cannot find" "$1" | head -n 80 || true
           }
-          mkdir -p .build/test-results
-          scheme="HaishinKit-Package"
-          test_target="RTMPHaishinKitTests"
-          status=0
-          : > .build/test-results/rtmp-tests.log
-          : > .build/test-results/summary.md
-          : > .build/test-results/failures.md
-          logger_info "Running ${test_target} with ${scheme} on iOS Simulator"
-          python3 .github/scripts/run_ios_tests.py "${test_target}" .build/test-results \
-            2>&1 | bash .github/scripts/colorize-test-log.sh
-          status=${PIPESTATUS[0]}
-          cat .build/test-results/ios-tests.log >> .build/test-results/rtmp-tests.log
+          cp .build/test-results/ios-tests.log .build/test-results/rtmp-tests.log
           if [ "${status}" -eq 0 ]; then
             logger_info "RTMPHaishinKit iOS tests passed"
             printf '\033[32m[pass]\033[0m RTMPHaishinKit iOS tests\n'
             echo "- PASS: full RTMPHaishinKit iOS test suite" >> .build/test-results/summary.md
           else
             logger_error "RTMPHaishinKit iOS tests failed with exit code ${status}"
-            logger_error_line "Failed tests and compiler diagnostics are summarized in the next step"
+            logger_error_line "Extracting failure diagnostics"
             {
               echo "- FAIL: full RTMPHaishinKit iOS test suite, exit code \`${status}\`"
               echo
@@ -335,13 +376,6 @@ jobs:
               grep -n -E "\\[Runner infrastructure\\]|The test runner hung" .build/test-results/ios-tests.log | head -n 40 || true
             } >> .build/test-results/failures.md
           fi
-          echo "${status}" > .build/test-results/exit-code
-
-      - name: Extract RTMP failed tests
-        if: always()
-        shell: bash
-        run: |
-          status="$(cat .build/test-results/exit-code 2>/dev/null || echo 1)"
           if [ "${status}" -eq 0 ]; then
             echo "RTMPHaishinKit iOS tests passed; no failure extraction needed."
           else
@@ -353,13 +387,17 @@ jobs:
 
       - name: Summarize errors and warnings
         if: always()
+        timeout-minutes: 2
+        continue-on-error: true
         shell: bash
         run: |
           python3 .github/scripts/ci_test_summary.py .build/test-results/ios-tests.log \
-            --markdown .build/test-results/ci-summary.md --github-summary || true
+            --markdown .build/test-results/ci-summary.md
 
       - name: Summarize failed suites
         if: always()
+        timeout-minutes: 1
+        continue-on-error: true
         shell: bash
         run: |
           logger_info() {
@@ -403,12 +441,11 @@ jobs:
             echo "<details><summary>Last 120 log lines</summary>"
             echo
             echo '```text'
-            tail -n 120 .build/test-results/rtmp-tests.log
+            tail -n 120 .build/test-results/ios-tests.log
             echo '```'
             echo
             echo "</details>"
           } >> "${GITHUB_STEP_SUMMARY}"
-          exit "${status}"
 
       - name: Upload test log
         if: always()
@@ -461,6 +498,40 @@ jobs:
         shell: bash
         run: |
           set +e
+          mkdir -p .build/haishinkit-test-results
+          scheme="HaishinKit-Package"
+          test_target="HaishinKitTests"
+          : > .build/haishinkit-test-results/summary.md
+          : > .build/haishinkit-test-results/failures.md
+          echo "Running ${test_target} with ${scheme} on iOS Simulator"
+          python3 .github/scripts/run_ios_tests.py "${test_target}" .build/haishinkit-test-results \
+            2>&1 | bash .github/scripts/colorize-test-log.sh
+          status=${PIPESTATUS[0]}
+          echo "${status}" > .build/haishinkit-test-results/exit-code || echo "::warning::Cannot save test exit code"
+          exit "${status}"
+
+      - name: Save haishinkit iOS logs before summaries
+        if: always()
+        timeout-minutes: 2
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: haishinkit-ios-early-logs-${{ github.run_attempt }}
+          path: |
+            .build/haishinkit-test-results/exit-code
+            .build/haishinkit-test-results/attempts.md
+            .build/haishinkit-test-results/attempt-*/*.log
+            .build/haishinkit-test-results/attempt-*/*.status.json
+          compression-level: 1
+          if-no-files-found: warn
+
+      - name: Extract HaishinKit failed tests
+        if: always()
+        timeout-minutes: 1
+        continue-on-error: true
+        shell: bash
+        run: |
+          status="$(cat .build/haishinkit-test-results/exit-code 2>/dev/null || echo 1)"
           logger_info() {
             printf '\033[36m[info]\033[0m %s\n' "$1"
             echo "::notice title=HaishinKit Tests::$1"
@@ -475,25 +546,14 @@ jobs:
           extract_errors() {
             grep -n -E "^error:|^fatal error:|^/.+:[0-9]+:[0-9]+: error:|No such module|cannot find" "$1" | head -n 80 || true
           }
-          mkdir -p .build/haishinkit-test-results
-          scheme="HaishinKit-Package"
-          test_target="HaishinKitTests"
-          status=0
-          : > .build/haishinkit-test-results/haishinkit-tests.log
-          : > .build/haishinkit-test-results/summary.md
-          : > .build/haishinkit-test-results/failures.md
-          logger_info "Running ${test_target} with ${scheme} on iOS Simulator"
-          python3 .github/scripts/run_ios_tests.py "${test_target}" .build/haishinkit-test-results \
-            2>&1 | bash .github/scripts/colorize-test-log.sh
-          status=${PIPESTATUS[0]}
-          cat .build/haishinkit-test-results/ios-tests.log >> .build/haishinkit-test-results/haishinkit-tests.log
+          cp .build/haishinkit-test-results/ios-tests.log .build/haishinkit-test-results/haishinkit-tests.log
           if [ "${status}" -eq 0 ]; then
             logger_info "HaishinKit iOS tests passed"
             printf '\033[32m[pass]\033[0m HaishinKit iOS tests\n'
             echo "- PASS: full HaishinKit iOS test suite" >> .build/haishinkit-test-results/summary.md
           else
             logger_error "HaishinKit iOS tests failed with exit code ${status}"
-            logger_error_line "Failed tests and compiler diagnostics are summarized in the next step"
+            logger_error_line "Extracting failure diagnostics"
             {
               echo "- FAIL: full HaishinKit iOS test suite, exit code \`${status}\`"
               echo
@@ -503,13 +563,6 @@ jobs:
               grep -n -E "\\[Runner infrastructure\\]|The test runner hung" .build/haishinkit-test-results/ios-tests.log | head -n 40 || true
             } >> .build/haishinkit-test-results/failures.md
           fi
-          echo "${status}" > .build/haishinkit-test-results/exit-code
-
-      - name: Extract HaishinKit failed tests
-        if: always()
-        shell: bash
-        run: |
-          status="$(cat .build/haishinkit-test-results/exit-code 2>/dev/null || echo 1)"
           if [ "${status}" -eq 0 ]; then
             echo "HaishinKit iOS tests passed; no failure extraction needed."
           else
@@ -521,13 +574,17 @@ jobs:
 
       - name: Summarize errors and warnings
         if: always()
+        timeout-minutes: 2
+        continue-on-error: true
         shell: bash
         run: |
           python3 .github/scripts/ci_test_summary.py .build/haishinkit-test-results/ios-tests.log \
-            --markdown .build/haishinkit-test-results/ci-summary.md --github-summary || true
+            --markdown .build/haishinkit-test-results/ci-summary.md
 
       - name: Summarize HaishinKit failed suites
         if: always()
+        timeout-minutes: 1
+        continue-on-error: true
         shell: bash
         run: |
           logger_info() {
@@ -571,12 +628,11 @@ jobs:
             echo "<details><summary>Last 120 log lines</summary>"
             echo
             echo '```text'
-            tail -n 120 .build/haishinkit-test-results/haishinkit-tests.log
+            tail -n 120 .build/haishinkit-test-results/ios-tests.log
             echo '```'
             echo
             echo "</details>"
           } >> "${GITHUB_STEP_SUMMARY}"
-          exit "${status}"
 
       - name: Upload HaishinKit test log
         if: always()

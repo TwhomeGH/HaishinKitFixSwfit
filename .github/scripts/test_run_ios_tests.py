@@ -2,6 +2,7 @@
 import unittest
 import tempfile
 import json
+import threading
 from pathlib import Path
 from unittest.mock import patch
 import run_ios_tests
@@ -11,6 +12,75 @@ from ci_test_summary import parse, render_markdown
 HUNG = "Testing failed:\n xctest encountered an error (The test runner hung before establishing connection.)\n** TEST FAILED **"
 
 class RunnerTests(unittest.TestCase):
+    def test_health_event_matches_saved_log(self):
+        stop = threading.Event()
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(run_ios_tests, "runner_snapshot", return_value={"simctl": "timeout"}), \
+             patch.object(stop, "wait", side_effect=lambda seconds: stop.set()), \
+             patch("builtins.print") as emit:
+            folder = Path(directory) / "attempt-1"
+            folder.mkdir()
+            run_ios_tests.monitor_runner(stop, folder / "test.log", "test-without-building", "target")
+            line = (folder / "runner-health.log").read_text(encoding="utf-8").strip()
+            emit.assert_called_once_with("[CI health] " + line, flush=True)
+            self.assertEqual(json.loads(line), {"stage": "test-without-building",
+                                                "attempt": "attempt-1", "simctl": "timeout"})
+
+    def test_health_snapshot_uses_second_cpu_sample_and_only_target_device(self):
+        cpu = "CPU usage: 95% idle\nCPU usage: 10% user, 24.5% sys, 65.5% idle\n"
+        devices = json.dumps({"devices": {"iOS": [
+            {"udid": "unrelated", "state": "Shutdown"},
+            {"udid": "target", "state": "Booted"}]}})
+        with patch.object(run_ios_tests, "probe", side_effect=[
+                (cpu, "ok"), ("2\n", "ok"), (devices, "ok")]):
+            sample = run_ios_tests.runner_snapshot(Path.cwd(), "target", threading.Event())
+        self.assertEqual(sample["cpuBusyPct"], 34.5)
+        self.assertEqual(sample["pressureLevelRaw"], 2)
+        self.assertEqual(sample["deviceState"], "Booted")
+        self.assertNotIn("unrelated", json.dumps(sample))
+
+    def test_health_probe_failures_are_not_zero_measurements(self):
+        with patch.object(run_ios_tests, "probe", return_value=("", "timeout")), \
+             patch.object(run_ios_tests.shutil, "disk_usage", side_effect=OSError):
+            sample = run_ios_tests.runner_snapshot(Path.cwd(), "target", threading.Event())
+        self.assertEqual(sample["simctl"], "timeout")
+        for key in ("cpuBusyPct", "pressureLevelRaw", "diskFreeGiB", "deviceState"):
+            self.assertIsNone(sample[key])
+
+    def test_finished_stage_does_not_launch_simctl(self):
+        stop = threading.Event()
+        stop.set()
+        with patch.object(run_ios_tests, "probe", return_value=("", "unavailable")) as probe:
+            self.assertIsNone(run_ios_tests.runner_snapshot(Path.cwd(), "target", stop))
+        self.assertFalse(any("simctl" in call.args[0] for call in probe.call_args_list))
+
+    def test_progress_reports_only_new_lines_and_quiet_time(self):
+        with tempfile.TemporaryDirectory() as directory, patch("builtins.print") as emit:
+            log = Path(directory) / "test.log"
+            log.write_text("private arguments\nTest Case example started\n", encoding="utf-8")
+            size, changed = run_ios_tests.report_progress(log, 0, 0, 0, 30, 660)
+            self.assertEqual(changed, 30)
+            self.assertIn("Test Case example", str(emit.call_args_list))
+            self.assertNotIn("private arguments", str(emit.call_args_list))
+            emit.reset_mock()
+            run_ios_tests.report_progress(log, 0, size, changed, 60, 660)
+            self.assertIn("quiet=30s", str(emit.call_args_list))
+            self.assertNotIn("Test Case example", str(emit.call_args_list))
+            emit.assert_called_once()
+
+    def test_failure_tail_before_cleanup_and_json_exclusion(self):
+        with tempfile.TemporaryDirectory() as directory, patch("builtins.print") as emit:
+            log = Path(directory) / "build.log"
+            log.write_text("error: build interrupted", encoding="utf-8")
+            with patch.object(run_ios_tests, "run", return_value=124):
+                self.assertEqual(run_ios_tests.stage_run([], 1500, log), 124)
+            self.assertIn("[CI failure] error: build interrupted", str(emit.call_args_list))
+            emit.reset_mock()
+            devices = Path(directory) / "devices.json"
+            devices.write_text("Test Case hidden", encoding="utf-8")
+            run_ios_tests.report_progress(devices, 0, 0, 0, 30, 60)
+            self.assertNotIn("hidden", str(emit.call_args_list))
+
     def test_only_runner_hang_is_retryable(self):
         self.assertTrue(retryable(HUNG))
         self.assertFalse(retryable("error: compile failed"))
