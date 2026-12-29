@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""以獨立模擬器執行 iOS 測試；僅對 runner 連線前卡住重試一次。"""
+"""在專用模擬器分段建置與測試。僅針對開機或 XCTest 連線前故障重試一次。"""
 import argparse
 import json
 import os
@@ -106,13 +106,58 @@ def runner_snapshot(folder, udid, stop):
     return sample
 
 
-def monitor_runner(stop, log, stage, udid):
+def resource_totals():
+    """Keep only aggregate RSS/CPU for the toolchain, never paths or arguments."""
+    swap, _ = probe(["/usr/sbin/sysctl", "-n", "vm.swapusage"])
+    used = re.search(r"used\s*=\s*([\d.]+[KMGTP])", swap)
+    listing, status = probe(["/bin/ps", "-axo", "pcpu=,rss=,comm="])
+    groups = {}
+    for line in listing.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) != 3:
+            continue
+        cpu, rss, path = fields
+        name = Path(path).name
+        if name not in ("xcodebuild", "swift-frontend", "CoreSimulatorService",
+                        "com.apple.CoreSimulator.CoreSimulatorService", "Simulator", "xctest"):
+            continue
+        if not rss.isdigit() or not re.fullmatch(r"\d+(?:\.\d+)?", cpu):
+            continue
+        group = groups.setdefault(name, {"count": 0, "rssKiB": 0, "cpuPct": 0.0})
+        group["count"] += 1
+        group["rssKiB"] += int(rss)
+        group["cpuPct"] += float(cpu)
+    return {"swapUsed": used.group(1) if used else None,
+            "toolProcesses": groups if status == "ok" else None}
+
+
+class Watchdog:
+    """Monitor thread publishes an immutable snapshot. Silence alone is not a hang."""
+    health = (0, 0.0)
+
+    def observe(self, sample, now):
+        count, previous = self.health
+        bad = sample.get("simctl") != "ok" or sample.get("deviceState") != "Booted"
+        self.health = ((count if now - previous <= 120 else 0) + 1 if bad else 0, now)
+
+    def stalled(self, quiet, now):
+        count, last = self.health
+        return quiet >= 300 and count >= 3 and now - last <= 90
+
+
+def monitor_runner(stop, log, stage, udid, watchdog=None):
     while not stop.is_set():
         started = time.monotonic()
         try:
             sample = runner_snapshot(log.parent, udid, stop)
             if sample is None or stop.is_set():
                 return
+            if watchdog:
+                watchdog.observe(sample, time.monotonic())
+                sample["consecutiveUnhealthy"] = watchdog.health[0]
+                sample.update(resource_totals())
+                if stop.is_set():
+                    return
             sample.update(stage=stage, attempt=log.parent.name)
             line = json.dumps(sample, separators=(",", ":"))
             print(f"[CI health] {line}", flush=True)
@@ -152,12 +197,14 @@ def run(command, timeout, log):
         try:
             started = changed = time.monotonic()
             deadline = started + timeout
+            watchdog = Watchdog()
+            warned = False
             if sys.platform == "darwin" and command[0] == "xcodebuild":
                 destination = next((str(arg) for arg in command if str(arg).startswith("platform=iOS Simulator,id=")), "")
                 if destination:
                     try:
                         threading.Thread(target=monitor_runner, daemon=True,
-                                         args=(stop, log, command[1], destination.split("id=", 1)[1])).start()
+                                         args=(stop, log, command[1], destination.split("id=", 1)[1], watchdog)).start()
                     except RuntimeError:
                         print("[CI health] monitor unavailable", flush=True)
             previous = 0
@@ -168,14 +215,35 @@ def run(command, timeout, log):
                 try:
                     return process.wait(timeout=min(30, remaining))
                 except subprocess.TimeoutExpired:
-                    previous, changed = report_progress(log, started, previous, changed, time.monotonic(), timeout)
+                    now = time.monotonic()
+                    previous, changed = report_progress(log, started, previous, changed, now, timeout)
+                    if command[0] != "xcodebuild":
+                        continue
+                    quiet = now - changed
+                    stalled = watchdog.stalled(quiet, now)
+                    if quiet < 180:
+                        warned = False
+                    elif not warned or stalled:
+                        warned = True
+                        event = "stall" if stalled else "quiet"
+                        message = (f"[CI watchdog] {event} stage={command[1]} quiet={quiet:.0f}s "
+                                   f"consecutiveUnhealthy={watchdog.health[0]} bytes={previous}")
+                        print("::warning::" + message, flush=True)
+                        with log.with_name("watchdog.log").open("a", encoding="utf-8") as report:
+                            report.write(message + "\n")
+                    if stalled:
+                        raise subprocess.TimeoutExpired(command, now - started)
         except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGTERM)
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(process.pid, sig)
+                    process.wait(timeout=10)
+                    break
+                except ProcessLookupError:
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            output.seek(0, os.SEEK_END)
             output.write("\n[Runner infrastructure] command timed out\n")
             return 124
         finally:
@@ -212,135 +280,213 @@ def stage_run(command, timeout, log):
     return code
 
 
+PHASES = ("simulator", "build", "test", "cleanup")
+
+
+def checked(stage, command, limit, log):
+    code = stage_run(command, limit, log)
+    if code:
+        raise StageFailure(stage, code)
+
+
+def devices(folder, phase, udid=None):
+    """Bounded preflight. A responsive list alone does not prove our device is booted."""
+    code = 1
+    for n in (1, 2):
+        path = folder / f"devices-{phase}-{n}.json"
+        code = stage_run(["xcrun", "simctl", "list", "devices", "--json"], 20, path)
+        if not code:
+            try:
+                groups = json.loads(path.read_text(encoding="utf-8"))["devices"]
+                if isinstance(groups, dict) and (not udid or any(
+                    d.get("udid") == udid and d.get("state") == "Booted"
+                    for group in groups.values() for d in group
+                )):
+                    return groups
+            except (ValueError, TypeError, KeyError, AttributeError):
+                pass
+            code = 1
+        print(f"::warning::CoreSimulator {phase} check {n}/2 failed exit={code}", flush=True)
+        if n == 1:
+            time.sleep(3)
+    raise StageFailure(f"preflight-{phase}", code)
+
+
+def setup(args, folder, state):
+    available = devices(folder, "simulator")
+    checked("list-runtimes", ["xcrun", "simctl", "list", "runtimes", "--json"], 60, folder / "runtimes.json")
+    runtimes = json.loads((folder / "runtimes.json").read_text(encoding="utf-8"))["runtimes"]
+    model, kind, runtime = choose_device(available, runtimes, args.runtime)
+    name = f"ci-{args.target}-{uuid.uuid4().hex[:8]}"
+    udid = subprocess.check_output(["xcrun", "simctl", "create", name, kind, runtime],
+                                   text=True, timeout=90).strip()
+    if not udid:
+        raise StageFailure("create", 1)
+    state.update(udid=udid, device=f"{model} ({kind}) @ {runtime}")
+    save(folder, state)
+    (folder / "destination.txt").write_text(
+        f"name={model}\ntype={kind}\nruntime={runtime}\nUDID={udid}\n", encoding="utf-8")
+    checked("boot", ["xcrun", "simctl", "boot", udid], 120, folder / "boot.log")
+    checked("bootstatus", ["xcrun", "simctl", "bootstatus", udid, "-b"], 300, folder / "bootstatus.log")
+
+
+def xcode(args, folder, state, phase):
+    build = phase == "build"
+    udid = state["udid"]
+    devices(folder, phase, udid)
+    if build and state["built"]:
+        (folder / "build.log").write_text("Reusing successful build from attempt-1\n", encoding="utf-8")
+        return
+    stage = "build-for-testing" if build else "test-without-building"
+    target = "HaishinKitTests/OutgoingStreamTests" if args.tsan else args.target
+    command = ["xcodebuild", stage, "-scheme", "HaishinKit-Package",
+               "-derivedDataPath", state["derived"],
+               "-clonedSourcePackagesDirPath", str(Path.cwd() / ".build" / "SourcePackages"),
+               "-destination", f"platform=iOS Simulator,id={udid}",
+               "-destination-timeout", "60", "-parallel-testing-enabled", "NO",
+               f"-only-testing:{target}"]
+    if args.tsan:
+        command.extend(["-enableThreadSanitizer", "YES"])
+    command.extend(["-resultBundlePath", str(folder / ("Build.xcresult" if build else "Tests.xcresult"))])
+    checked(stage, command, 1500 if build else 660, folder / f"{phase}.log")
+    if build:
+        state["built"] = True
+    elif args.tsan and not re.search(r"(?:Test (?:Suite|Case)|Suite |Testing |Test suite).*OutgoingStreamTests",
+                                     read(folder / "test.log")):
+        raise StageFailure("tsan-no-matching-tests", 1)
+
+
+def read(path):
+    return path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+
+
+def save(folder, state):
+    path = folder / "state.json"
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(state), encoding="utf-8")
+    temp.replace(path)
+
+
+def cleanup(folder, state):
+    udid = state.get("udid")
+    if not udid:
+        return False
+    # Never operate on a device other than the one created for this attempt.
+    for _ in range(2):
+        if not stage_run(["xcrun", "simctl", "list", "devices", "--json"], 20, folder / "devices-after.json"):
+            break
+    else:
+        return False
+    if stage_run(["xcrun", "simctl", "shutdown", udid], 60, folder / "shutdown.log") == 124:
+        return False
+    return stage_run(["xcrun", "simctl", "delete", udid], 60, folder / "delete.log") == 0
+
+
+def finish(args, folder, state):
+    status = state["exit"]
+    stage = state["stage"]
+    service_ok = cleanup(folder, state)
+    text = read(folder / "build.log") + "\n" + read(folder / "test.log")
+    if state.get("udid") and not service_ok:
+        print("::warning::CoreSimulator cleanup failed; no retry", flush=True)
+        text += f"\n[Runner infrastructure] cleanup incomplete; no retry; retained UDID={state['udid']}\n"
+    if stage == "build-for-testing" and status:
+        text += "\n[CI stage] tests not started: build failed\n"
+    if status and not ((stage == "build-for-testing" and status != 124)
+                       or (stage == "test-without-building" and test_failure_reported(text))):
+        text += f"\n[Runner infrastructure] stage={stage} exit={status}\n"
+    for name in ("simulator.log", "boot.log", "bootstatus.log", "watchdog.log"):
+        path = folder / name
+        if path.exists():
+            tail = "\n".join(read(path).splitlines()[-40:]) or "(no output)"
+            text += f"\n[CI diagnostic] {name}\n{tail}\n"
+    (args.output / "ios-tests.log").write_text(text, encoding="utf-8")
+    (args.output / "exit-code").write_text(str(status) + "\n", encoding="utf-8")
+    detail = (f"- Attempt {args.attempt}: device={state.get('device', 'unselected')}; "
+              f"exit={status}; stage={stage}; serviceResponsive={service_ok}; artifacts: {folder.name}/")
+    print(f"[CI attempt] {detail}", flush=True)
+    with (args.output / "attempts.md").open("a", encoding="utf-8") as out:
+        out.write(detail + "\n")
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+            out.write(f"\n### {args.target} iOS\n\n{detail}\n")
+    # Never retry a suspected stall, failed preflight, assertion, compile error or hard timeout.
+    retry = (args.attempt == 1 and service_ok and status != 0 and
+             (stage in ("boot", "bootstatus") or
+              (stage == "test-without-building" and status != 124 and retryable(text))))
+    state.update(retry=retry, cleaned=True)
+    save(folder, state)
+    return status
+
+
+def phase_run(args, phase):
+    folder = args.output / f"attempt-{args.attempt}"
+    folder.mkdir(parents=True, exist_ok=True)
+    if phase == "simulator":
+        if (folder / "state.json").exists():
+            raise RuntimeError("Refusing to overwrite a previous attempt")
+        derived = args.output.resolve().parent / f"ios-derived-{uuid.uuid4().hex}"
+        state = dict(target=args.target, tsan=args.tsan, derived=str(derived), built=False)
+        if args.attempt == 2:
+            previous = json.loads(read(args.output / "attempt-1/state.json"))
+            if not previous["retry"] or previous["target"] != args.target or previous["tsan"] != args.tsan:
+                raise RuntimeError("Invalid retry")
+            state.update(derived=previous["derived"], built=previous["built"])
+        else:
+            for name in ("summary.md", "failures.md", "attempts.md"):
+                (args.output / name).write_text("", encoding="utf-8")
+    else:
+        state = json.loads(read(folder / "state.json"))
+        if state["target"] != args.target or state["tsan"] != args.tsan or state.get("cleaned"):
+            raise RuntimeError("Invalid iOS attempt state")
+        if phase == "cleanup":
+            if not state["exit"] and state["stage"] != "test-without-building":
+                state.update(exit=1, stage="interrupted")
+            return finish(args, folder, state)
+        required = "simulator" if phase == "build" else "build-for-testing"
+        if state["exit"] or state["stage"] != required:
+            raise RuntimeError(f"{phase} requires successful {required}")
+    # Leave a failure marker even if the shell is killed before stage_run returns.
+    state.update(stage=phase, exit=1)
+    save(folder, state)
+    try:
+        if phase == "simulator":
+            setup(args, folder, state)
+        else:
+            xcode(args, folder, state, phase)
+            state["stage"] = "build-for-testing" if phase == "build" else "test-without-building"
+        state["exit"] = 0
+    except (RuntimeError, subprocess.SubprocessError, OSError, ValueError, KeyError) as error:
+        if isinstance(error, StageFailure):
+            state.update(stage=error.stage, exit=error.code)
+        elif isinstance(error, subprocess.TimeoutExpired):
+            state.update(stage="create", exit=124)
+        print(f"::error::{phase}: {error}", flush=True)
+        with (folder / f"{phase}.log").open("a", encoding="utf-8") as output:
+            output.write(f"\n[CI failure] {error}\n")
+    save(folder, state)
+    return state["exit"]
+
+
 def main():
-    """建立、啟動、測試與清理本次專用模擬器，保留各次嘗試資料。"""
     parser = argparse.ArgumentParser()
     parser.add_argument("target")
     parser.add_argument("output", type=Path)
     parser.add_argument("--runtime", default=os.environ.get("IOS_TEST_RUNTIME", "27.0"))
+    parser.add_argument("--phase", choices=PHASES)
+    parser.add_argument("--attempt", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--tsan", action="store_true")
     args = parser.parse_args()
-    args.output.mkdir(parents=True, exist_ok=True)
-    final_log = args.output / "ios-tests.log"
-    attempts = []
-    # 建置產物放在 artifact 目錄之外；重試只重跑測試，不重編整套 SDK。
-    derived_data = args.output.resolve().parent / f"ios-derived-{uuid.uuid4().hex}"
-    built = False
-    status = 1
-    for attempt in (1, 2):
-        folder = args.output / f"attempt-{attempt}"
-        folder.mkdir(parents=True, exist_ok=True)
-        udid = None
-        device_label = "unselected"
-        failed_stage = None
-        service_ok = False
-        test_log = folder / "test.log"
-        try:
-            for kind in ("devices", "runtimes"):
-                code = stage_run(["xcrun", "simctl", "list", kind, "--json"], 60, folder / f"{kind}.json")
-                if code:
-                    raise StageFailure(f"list-{kind}", code)
-            devices = json.loads((folder / "devices.json").read_text())["devices"]
-            runtimes = json.loads((folder / "runtimes.json").read_text())["runtimes"]
-            device_name, device_type, runtime = choose_device(devices, runtimes, args.runtime)
-            name = f"ci-{args.target}-{uuid.uuid4().hex[:8]}"
-            udid = subprocess.check_output(["xcrun", "simctl", "create", name, device_type, runtime], text=True, timeout=90).strip()
-            device_label = f"{device_name} ({device_type}) @ {runtime}"
-            (folder / "destination.txt").write_text(
-                f"name={device_name}\ntype={device_type}\nruntime={runtime}\nUDID={udid}\n", encoding="utf-8")
-            print(f"Attempt {attempt}: device={device_name} type={device_type} runtime={runtime} UDID={udid}", flush=True)
-            code = stage_run(["xcrun", "simctl", "boot", udid], 120, folder / "boot.log")
-            if code:
-                raise StageFailure("boot", code)
-            for boot_try in (1, 2):
-                log_name = "bootstatus.log" if boot_try == 1 else "bootstatus-retry.log"
-                code = stage_run(["xcrun", "simctl", "bootstatus", udid, "-b"], 300, folder / log_name)
-                if code == 0:
-                    break
-                if boot_try == 1 and code == 124:
-                    print("[CI stage] bootstatus timed out; retrying the same simulator once", flush=True)
-                    continue
-                raise StageFailure("bootstatus", code)
-            common = ["-scheme", "HaishinKit-Package", "-derivedDataPath", str(derived_data),
-                      "-clonedSourcePackagesDirPath", str(Path.cwd() / ".build" / "SourcePackages"),
-                      "-destination", f"platform=iOS Simulator,id={udid}",
-                      "-destination-timeout", "60", "-parallel-testing-enabled", "NO",
-                      f"-only-testing:{args.target}"]
-            stage = "build-for-testing"
-            if not built:
-                print("[CI stage] build-for-testing: limit=1500s", flush=True)
-                status = stage_run(["xcodebuild", stage, *common, "-resultBundlePath",
-                              str(folder / "Build.xcresult")], 1500, folder / "build.log")
-                built = status == 0
-            if built:
-                stage = "test-without-building"
-                print("[CI stage] test-without-building: limit=660s", flush=True)
-                status = stage_run(["xcodebuild", stage, *common, "-resultBundlePath",
-                              str(folder / "Tests.xcresult")], 660, test_log)
-            else:
-                test_log.write_text("[CI stage] tests not started: build failed\n", encoding="utf-8")
-            if status:
-                text = test_log.read_text(encoding="utf-8", errors="replace")
-                # xcodebuild 的測試斷言失敗也會回 65；只有沒有測試結果、
-                # 真正卡在 runner／逾時才標成 infrastructure。build-for-testing
-                # 的非逾時失敗是編譯錯誤，交給 compile summary，不誤標 runner。
-                test_failed = stage == "test-without-building" and test_failure_reported(text)
-                build_failed = stage == "build-for-testing" and status != 124
-                if not (test_failed or build_failed):
-                    with test_log.open("a", encoding="utf-8") as output:
-                        output.write(f"[Runner infrastructure] stage={stage} exit={status}\n")
-
-        except (RuntimeError, subprocess.SubprocessError, OSError, ValueError, KeyError) as error:
-            status = error.code if isinstance(error, StageFailure) else 1
-            failed_stage = error.stage if isinstance(error, StageFailure) else "setup"
-            with test_log.open("a", encoding="utf-8") as output:
-                output.write(f"[Runner infrastructure] {error}\n")
-        finally:
-            # 查詢本身也可能卡住；服務無回應就不繼續送清理或重試命令。
-            service_ok = False
-            for _ in range(2):
-                if stage_run(["xcrun", "simctl", "list", "devices", "--json"],
-                             60, folder / "devices-after.json") == 0:
-                    service_ok = True
-                    break
-                time.sleep(10)
-            if udid and service_ok:
-                shutdown = stage_run(["xcrun", "simctl", "shutdown", udid], 60, folder / "shutdown.log")
-                if shutdown == 124:
-                    service_ok = False
-                else:
-                    service_ok = stage_run(["xcrun", "simctl", "delete", udid], 60, folder / "delete.log") == 0
-            if udid and not service_ok:
-                with test_log.open("a", encoding="utf-8") as output:
-                    output.write(f"[Runner infrastructure] service unavailable or cleanup failed; no retry; retained UDID={udid}\n")
-
-        text = test_log.read_text(encoding="utf-8", errors="replace")
-        build_log = folder / "build.log"
-        if build_log.exists():
-            text = build_log.read_text(encoding="utf-8", errors="replace") + "\n" + text
-        if failed_stage:
-            for filename in ("boot.log", "bootstatus.log", "devices-after.json"):
-                log = folder / filename
-                if log.exists():
-                    tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]
-                    text += f"\n[CI diagnostic] {filename}\n" + ("\n".join(tail) or "(no output)") + "\n"
-        final_log.write_text(text, encoding="utf-8")
-        print(f"[CI attempt] attempt={attempt} exit={status} stage={failed_stage or stage} "
-              f"serviceResponsive={service_ok} log={final_log}", flush=True)
-        attempts.append(f"- Attempt {attempt}: device={device_label}; exit={status}; stage={failed_stage or stage}; serviceResponsive={service_ok}; artifacts: attempt-{attempt}/")
-        (args.output / "attempts.md").write_text("\n".join(attempts) + "\n", encoding="utf-8")
-        if status == 0 or attempt == 2 or not service_ok or not (failed_stage in ("boot", "bootstatus") or retryable(text) or (status == 124 and built)):
-            break
-        print("::warning::模擬器／XCTest runner 啟動故障，保留首次資料並以新模擬器重試一次", flush=True)
-    summary = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary:
-        with open(summary, "a", encoding="utf-8") as output:
-            output.write("\n### iOS 模擬器測試嘗試\n\n" + "\n".join(attempts) + "\n")
-    return status
+    if args.phase:
+        return phase_run(args, args.phase)
+    for args.attempt in (1, 2):
+        for phase in PHASES[:-1]:
+            if phase_run(args, phase):
+                break
+        status = phase_run(args, "cleanup")
+        if not json.loads(read(args.output / f"attempt-{args.attempt}/state.json"))["retry"]:
+            return status
 
 
 if __name__ == "__main__":
     sys.exit(main())
-
-
-
-

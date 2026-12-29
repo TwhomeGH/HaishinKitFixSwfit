@@ -1,0 +1,55 @@
+name: iOS phase
+description: Run a single simulator phase and immediately checkpoint its diagnostics
+inputs:
+  target:
+    description: XCTest target
+    required: true
+  output:
+    description: Dedicated results directory
+    required: true
+  tsan:
+    description: Restrict to OutgoingStreamTests under Thread Sanitizer
+    default: 'false'
+  phase:
+    description: simulator, build, test or cleanup
+    required: true
+  attempt:
+    description: Attempt number
+    default: '1'
+runs:
+  using: composite
+  steps:
+    - name: Run phase
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        RESULTS: ${{ inputs.output }}
+        ATTEMPT: ${{ inputs.attempt }}
+        PHASE: ${{ inputs.phase }}
+        TSAN: ${{ inputs.tsan }}
+      run: |
+        flags=()
+        if [[ "$TSAN" == true ]]; then flags+=(--tsan); fi
+        set +e
+        python3 -u .github/scripts/run_ios_tests.py "$TARGET" "$RESULTS" --phase "$PHASE" --attempt "$ATTEMPT" "${flags[@]}" \
+          2>&1 | bash .github/scripts/colorize-test-log.sh
+        exit "${PIPESTATUS[0]}"
+
+    - name: Upload phase logs before the next phase
+      if: always()
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.target }}-${{ inputs.phase }}-${{ github.run_attempt }}-${{ inputs.attempt }}
+        compression-level: 1
+        if-no-files-found: warn
+        path: |
+          ${{ inputs.output }}/attempt-${{ inputs.attempt }}/${{ inputs.phase }}.log
+          ${{ inputs.output }}/attempt-${{ inputs.attempt }}/boot*.log
+          ${{ inputs.output }}/attempt-${{ inputs.attempt }}/runner-health.log
+          ${{ inputs.output }}/attempt-${{ inputs.attempt }}/watchdog.log
+          ${{ inputs.output }}/attempt-${{ inputs.attempt }}/shutdown.log
+          ${{ inputs.output }}/attempt-${{ inputs.attempt }}/delete.log
+          ${{ inputs.output }}/attempt-${{ inputs.attempt }}/*.status.json
+          ${{ inputs.output }}/attempt-${{ inputs.attempt }}/destination.txt
+          ${{ inputs.output }}/attempt-${{ inputs.attempt }}/state.json

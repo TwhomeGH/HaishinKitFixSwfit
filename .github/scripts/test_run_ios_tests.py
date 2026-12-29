@@ -12,6 +12,100 @@ from ci_test_summary import parse, render_markdown
 HUNG = "Testing failed:\n xctest encountered an error (The test runner hung before establishing connection.)\n** TEST FAILED **"
 
 class RunnerTests(unittest.TestCase):
+    def test_resource_samples_aggregate_without_paths_or_other_programs(self):
+        listing = "82.5 100 /private/one/swift-frontend\n20 50 swift-frontend\n4 60 /other/program\n"
+        with patch.object(run_ios_tests, "probe", side_effect=[("used = 2.5M", "ok"), (listing, "ok")]):
+            self.assertEqual(run_ios_tests.resource_totals(), {
+                "swapUsed": "2.5M",
+                "toolProcesses": {"swift-frontend": {"count": 2, "rssKiB": 150, "cpuPct": 102.5}}})
+
+    def test_missing_test_result_and_test_timeout_cannot_turn_green(self):
+        for stage, code, expected in (("build-for-testing", 0, 1),
+                                      ("test-without-building", 124, 124)):
+            with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {}, clear=True), \
+                 patch.object(run_ios_tests, "cleanup", return_value=True), patch("builtins.print"):
+                folder = Path(directory) / "attempt-1"
+                folder.mkdir()
+                run_ios_tests.save(folder, dict(target="ExampleTests", tsan=False, stage=stage, exit=code))
+                with patch("sys.argv", ["runner", "ExampleTests", directory, "--phase", "cleanup"]):
+                    self.assertEqual(run_ios_tests.main(), expected)
+                result = json.loads((folder / "state.json").read_text())
+                self.assertFalse(result["retry"])
+                self.assertEqual(result["exit"], expected)
+
+    def test_stall_requires_fresh_failures_and_silence(self):
+        watch = run_ios_tests.Watchdog()
+        bad = {"simctl": "timeout"}
+        for now in (60, 120):
+            watch.observe(bad, now)
+        self.assertFalse(watch.stalled(600, 125))
+        watch.observe(bad, 180)
+        self.assertFalse(watch.stalled(299, 185))
+        self.assertTrue(watch.stalled(300, 185))
+        self.assertFalse(watch.stalled(600, 280))
+        watch.observe({"simctl": "ok", "deviceState": "Booted"}, 240)
+        self.assertFalse(watch.stalled(600, 245))
+
+    def test_stall_stops_only_current_process_group_and_preserves_124(self):
+        import subprocess
+        import signal
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(run_ios_tests.subprocess, "Popen") as spawn, \
+             patch.object(run_ios_tests.os, "killpg", create=True) as terminate, \
+             patch.object(signal, "SIGKILL", 9, create=True), \
+             patch.object(run_ios_tests.time, "monotonic", side_effect=[0, 0, 305]), \
+             patch.object(run_ios_tests.Watchdog, "stalled", return_value=True), patch("builtins.print"):
+            spawn.return_value.pid = 4321
+            spawn.return_value.wait.side_effect = [subprocess.TimeoutExpired("build", 30), 1]
+            log = Path(directory) / "build.log"
+            self.assertEqual(run_ios_tests.run(["xcodebuild", "build-for-testing"], 1500, log), 124)
+            terminate.assert_called_once_with(4321, signal.SIGTERM)
+            self.assertIn("stall stage=build-for-testing", (log.parent / "watchdog.log").read_text())
+
+    def test_preflight_rejects_wrong_device_and_limits_retries(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(run_ios_tests.time, "sleep"), \
+             patch("builtins.print"):
+            def fake(command, timeout, path):
+                path.write_text(json.dumps({"devices": {"iOS": [{"udid": "other", "state": "Booted"}]}}))
+                return 0
+            with patch.object(run_ios_tests, "stage_run", side_effect=fake) as stage:
+                with self.assertRaises(run_ios_tests.StageFailure):
+                    run_ios_tests.devices(Path(directory), "test", "target")
+                self.assertEqual(stage.call_count, 2)
+
+    def test_separate_invocations_reuse_device_derived_data_and_tsan_filter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            commands = []
+            def fake(command, timeout, log):
+                commands.append(command)
+                data = "ok"
+                if command[:3] == ["xcrun", "simctl", "list"]:
+                    runtime = "com.apple.iOS-27"
+                    data = json.dumps({"devices": {runtime: [{"name": "iPhone", "isAvailable": True,
+                        "deviceTypeIdentifier": "phone", "udid": "UUID-A", "state": "Booted"}]},
+                        "runtimes": [{"identifier": runtime, "version": "27.0", "isAvailable": True}]})
+                elif command[0] == "xcodebuild":
+                    data = "Test Suite 'OutgoingStreamTests' passed"
+                log.write_text(data, encoding="utf-8")
+                return 0
+            with patch.object(run_ios_tests, "run", side_effect=fake), \
+                 patch.object(run_ios_tests.subprocess, "check_output", return_value="UUID-A") as create, \
+                 patch.dict("os.environ", {}, clear=True), patch("builtins.print"):
+                for phase in run_ios_tests.PHASES:
+                    argv = ["runner", "HaishinKitTSan", directory, "--tsan", "--phase", phase]
+                    with patch("sys.argv", argv):
+                        self.assertEqual(run_ios_tests.main(), 0)
+                    self.assertEqual(any(c[2:3] == ["delete"] for c in commands), phase == "cleanup")
+            self.assertEqual(create.call_count, 1)
+            build, test = [c for c in commands if c[0] == "xcodebuild"]
+            for c in (build, test):
+                self.assertIn("platform=iOS Simulator,id=UUID-A", c)
+                self.assertIn("-only-testing:HaishinKitTests/OutgoingStreamTests", c)
+                self.assertIn("-enableThreadSanitizer", c)
+            self.assertEqual(build[build.index("-derivedDataPath")+1], test[test.index("-derivedDataPath")+1])
+            self.assertEqual((Path(directory) / "exit-code").read_text().strip(), "0")
+
+
     def test_health_event_matches_saved_log(self):
         stop = threading.Event()
         with tempfile.TemporaryDirectory() as directory, \
@@ -103,7 +197,7 @@ class RunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             def fake_run(command, timeout, log):
                 if command[:4] == ["xcrun", "simctl", "list", "devices"]:
-                    content = json.dumps({"devices": {"com.apple.iOS-27": [{"name": "iPhone", "isAvailable": True, "deviceTypeIdentifier": "phone"}]}})
+                    content = json.dumps({"devices": {"com.apple.iOS-27": [{"name": "iPhone", "isAvailable": True, "deviceTypeIdentifier": "phone", "udid": "UUID-B" if log.parent.name == "attempt-2" else "UUID-A", "state": "Booted"}]}})
                 elif command[:4] == ["xcrun", "simctl", "list", "runtimes"]:
                     content = json.dumps({"runtimes": [{"identifier": "com.apple.iOS-27", "version": "27.0", "isAvailable": True}]})
                 elif command[:2] == ["xcodebuild", "test-without-building"]:
@@ -127,7 +221,7 @@ class RunnerTests(unittest.TestCase):
             def fake_run(command, timeout, log):
                 calls.append(command)
                 if command[:4] == ["xcrun", "simctl", "list", "devices"]:
-                    content = json.dumps({"devices": {"com.apple.iOS-27": [{"name": "iPhone", "isAvailable": True, "deviceTypeIdentifier": "phone"}]}})
+                    content = json.dumps({"devices": {"com.apple.iOS-27": [{"name": "iPhone", "isAvailable": True, "deviceTypeIdentifier": "phone", "udid": "UUID-B" if log.parent.name == "attempt-2" else "UUID-A", "state": "Booted"}]}})
                 elif command[:4] == ["xcrun", "simctl", "list", "runtimes"]:
                     content = json.dumps({"runtimes": [{"identifier": "com.apple.iOS-27", "version": "27.0", "isAvailable": True}]})
                 elif command[:2] == ["xcodebuild", "test-without-building"]:
@@ -160,7 +254,7 @@ class RunnerTests(unittest.TestCase):
             def fake_run(command, timeout, log):
                 commands.append(command)
                 if command[:4] == ["xcrun", "simctl", "list", "devices"]:
-                    content = json.dumps({"devices": {"com.apple.iOS-27": [{"name": "iPhone", "isAvailable": True, "deviceTypeIdentifier": "phone"}]}})
+                    content = json.dumps({"devices": {"com.apple.iOS-27": [{"name": "iPhone", "isAvailable": True, "deviceTypeIdentifier": "phone", "udid": "UUID-B" if log.parent.name == "attempt-2" else "UUID-A", "state": "Booted"}]}})
                 elif command[:4] == ["xcrun", "simctl", "list", "runtimes"]:
                     content = json.dumps({"runtimes": [{"identifier": "com.apple.iOS-27", "version": "27.0", "isAvailable": True}]})
                 else:
@@ -186,7 +280,7 @@ class RunnerTests(unittest.TestCase):
                     calls.append(command)
                     code = 0
                     if command[:4] == ["xcrun", "simctl", "list", "devices"]:
-                        content = json.dumps({"devices": {"com.apple.iOS-27": [{"name": "iPhone", "isAvailable": True, "deviceTypeIdentifier": "phone"}]}})
+                        content = json.dumps({"devices": {"com.apple.iOS-27": [{"name": "iPhone", "isAvailable": True, "deviceTypeIdentifier": "phone", "udid": "UUID-B" if log.parent.name == "attempt-2" else "UUID-A", "state": "Booted"}]}})
                         if log.name == "devices-after.json" and not responsive:
                             code = 124
                     elif command[:4] == ["xcrun", "simctl", "list", "runtimes"]:

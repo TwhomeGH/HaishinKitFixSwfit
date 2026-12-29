@@ -1,0 +1,48 @@
+name: iOS retry
+description: Retry once with a new simulator and the same DerivedData
+inputs:
+  target:
+    description: XCTest target
+    required: true
+  output:
+    description: Dedicated results directory
+    required: true
+  tsan:
+    description: Restrict to OutgoingStreamTests under Thread Sanitizer
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Retry simulator
+      uses: ./.github/actions/ios-phase
+      with:
+        target: ${{ inputs.target }}
+        output: ${{ inputs.output }}
+        tsan: ${{ inputs.tsan }}
+        attempt: '2'
+        phase: simulator
+    - name: Retry build
+      uses: ./.github/actions/ios-phase
+      with:
+        target: ${{ inputs.target }}
+        output: ${{ inputs.output }}
+        tsan: ${{ inputs.tsan }}
+        attempt: '2'
+        phase: build
+    - name: Retry test
+      uses: ./.github/actions/ios-phase
+      with:
+        target: ${{ inputs.target }}
+        output: ${{ inputs.output }}
+        tsan: ${{ inputs.tsan }}
+        attempt: '2'
+        phase: test
+    - name: Retry cleanup
+      if: ${{ !cancelled() }}
+      uses: ./.github/actions/ios-phase
+      with:
+        target: ${{ inputs.target }}
+        output: ${{ inputs.output }}
+        tsan: ${{ inputs.tsan }}
+        attempt: '2'
+        phase: cleanup

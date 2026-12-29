@@ -256,24 +256,48 @@ jobs:
           path: .build/haishinkit-macos-test-results
           if-no-files-found: error
 
-      - name: Run RTMP tests
-        id: rtmp_tests
-        timeout-minutes: 65
+      - name: RTMP iOS Simulator
+        id: rtmp_simulator
         if: ${{ !cancelled() && steps.scripts.outcome == 'success' }}
-        shell: bash
-        run: |
-          set +e
-          mkdir -p .build/test-results
-          scheme="HaishinKit-Package"
-          test_target="RTMPHaishinKitTests"
-          : > .build/test-results/summary.md
-          : > .build/test-results/failures.md
-          echo "Running ${test_target} with ${scheme} on iOS Simulator"
-          python3 .github/scripts/run_ios_tests.py "${test_target}" .build/test-results \
-            2>&1 | bash .github/scripts/colorize-test-log.sh
-          status=${PIPESTATUS[0]}
-          echo "${status}" > .build/test-results/exit-code || echo "::warning::Cannot save test exit code"
-          exit "${status}"
+        timeout-minutes: 14
+        continue-on-error: true
+        uses: ./.github/actions/ios-phase
+        with:
+          phase: simulator
+          target: RTMPHaishinKitTests
+          output: .build/test-results
+
+      - name: RTMP iOS Build
+        id: rtmp_build_ios
+        if: ${{ !cancelled() && steps.rtmp_simulator.outcome == 'success' }}
+        timeout-minutes: 30
+        continue-on-error: true
+        uses: ./.github/actions/ios-phase
+        with:
+          phase: build
+          target: RTMPHaishinKitTests
+          output: .build/test-results
+
+      - name: RTMP iOS Test
+        id: rtmp_test
+        if: ${{ !cancelled() && steps.rtmp_build_ios.outcome == 'success' }}
+        timeout-minutes: 16
+        continue-on-error: true
+        uses: ./.github/actions/ios-phase
+        with:
+          phase: test
+          target: RTMPHaishinKitTests
+          output: .build/test-results
+
+      - name: Finish RTMP iOS tests
+        id: rtmp_tests
+        if: ${{ !cancelled() && steps.rtmp_simulator.outcome != 'skipped' }}
+        timeout-minutes: 42
+        uses: ./.github/actions/ios-suite
+        with:
+          tested: ${{ steps.rtmp_test.outcome }}
+          target: RTMPHaishinKitTests
+          output: .build/test-results
 
       - name: Save rtmp iOS logs before summaries
         if: always() && steps.rtmp_tests.outcome != 'skipped'
@@ -407,24 +431,48 @@ jobs:
           path: .build/test-results
           if-no-files-found: error
 
-      - name: Run HaishinKit tests
-        id: haishinkit_tests
-        timeout-minutes: 65
+      - name: HaishinKit iOS Simulator
+        id: haishinkit_simulator
         if: ${{ !cancelled() && steps.scripts.outcome == 'success' }}
-        shell: bash
-        run: |
-          set +e
-          mkdir -p .build/haishinkit-test-results
-          scheme="HaishinKit-Package"
-          test_target="HaishinKitTests"
-          : > .build/haishinkit-test-results/summary.md
-          : > .build/haishinkit-test-results/failures.md
-          echo "Running ${test_target} with ${scheme} on iOS Simulator"
-          python3 .github/scripts/run_ios_tests.py "${test_target}" .build/haishinkit-test-results \
-            2>&1 | bash .github/scripts/colorize-test-log.sh
-          status=${PIPESTATUS[0]}
-          echo "${status}" > .build/haishinkit-test-results/exit-code || echo "::warning::Cannot save test exit code"
-          exit "${status}"
+        timeout-minutes: 14
+        continue-on-error: true
+        uses: ./.github/actions/ios-phase
+        with:
+          phase: simulator
+          target: HaishinKitTests
+          output: .build/haishinkit-test-results
+
+      - name: HaishinKit iOS Build
+        id: haishinkit_build_ios
+        if: ${{ !cancelled() && steps.haishinkit_simulator.outcome == 'success' }}
+        timeout-minutes: 30
+        continue-on-error: true
+        uses: ./.github/actions/ios-phase
+        with:
+          phase: build
+          target: HaishinKitTests
+          output: .build/haishinkit-test-results
+
+      - name: HaishinKit iOS Test
+        id: haishinkit_test
+        if: ${{ !cancelled() && steps.haishinkit_build_ios.outcome == 'success' }}
+        timeout-minutes: 16
+        continue-on-error: true
+        uses: ./.github/actions/ios-phase
+        with:
+          phase: test
+          target: HaishinKitTests
+          output: .build/haishinkit-test-results
+
+      - name: Finish HaishinKit iOS tests
+        id: haishinkit_tests
+        if: ${{ !cancelled() && steps.haishinkit_simulator.outcome != 'skipped' }}
+        timeout-minutes: 42
+        uses: ./.github/actions/ios-suite
+        with:
+          tested: ${{ steps.haishinkit_test.outcome }}
+          target: HaishinKitTests
+          output: .build/haishinkit-test-results
 
       - name: Save haishinkit iOS logs before summaries
         if: always() && steps.haishinkit_tests.outcome != 'skipped'
@@ -622,6 +670,7 @@ jobs:
       # 只建置 RTC 目標：可單獨暴露 libdatachannel 標頭／符號漂移，不必等整個測試流程。
       # 網路卡住時不要吃掉 45 分鐘 job timeout：每次最多 10 分鐘，最多兩次。
       - name: Build RTCHaishinKit for macOS
+        id: rtc_build
         shell: bash
         run: |
           set +e
@@ -634,18 +683,48 @@ jobs:
           fi
           exit "${status}"
 
-      - name: Run RTCHaishinKit tests
-        shell: bash
-        run: |
-          set +e
-          mkdir -p .build/rtc-test-results
-          : > .build/rtc-test-results/summary.md
-          : > .build/rtc-test-results/failures.md
-          python3 .github/scripts/run_ios_tests.py RTCHaishinKitTests .build/rtc-test-results \
-            2>&1 | bash .github/scripts/colorize-test-log.sh
-          status=${PIPESTATUS[0]}
-          echo "${status}" > .build/rtc-test-results/exit-code || echo "::warning::Cannot save test exit code"
-          exit "${status}"
+      - name: RTCHaishinKit iOS Simulator
+        id: rtc_simulator
+        if: ${{ !cancelled() && steps.rtc_build.outcome == 'success' }}
+        timeout-minutes: 14
+        continue-on-error: true
+        uses: ./.github/actions/ios-phase
+        with:
+          phase: simulator
+          target: RTCHaishinKitTests
+          output: .build/rtc-test-results
+
+      - name: RTCHaishinKit iOS Build
+        id: rtc_build_ios
+        if: ${{ !cancelled() && steps.rtc_simulator.outcome == 'success' }}
+        timeout-minutes: 30
+        continue-on-error: true
+        uses: ./.github/actions/ios-phase
+        with:
+          phase: build
+          target: RTCHaishinKitTests
+          output: .build/rtc-test-results
+
+      - name: RTCHaishinKit iOS Test
+        id: rtc_test
+        if: ${{ !cancelled() && steps.rtc_build_ios.outcome == 'success' }}
+        timeout-minutes: 16
+        continue-on-error: true
+        uses: ./.github/actions/ios-phase
+        with:
+          phase: test
+          target: RTCHaishinKitTests
+          output: .build/rtc-test-results
+
+      - name: Finish RTCHaishinKit iOS tests
+        id: rtc_tests
+        if: ${{ !cancelled() && steps.rtc_simulator.outcome != 'skipped' }}
+        timeout-minutes: 42
+        uses: ./.github/actions/ios-suite
+        with:
+          tested: ${{ steps.rtc_test.outcome }}
+          target: RTCHaishinKitTests
+          output: .build/rtc-test-results
 
       - name: Save rtc iOS logs before summaries
         if: always()
@@ -765,9 +844,56 @@ jobs:
         with:
           platform: macOS
 
-      - name: Thread Sanitizer on iOS
+      - name: TSan iOS Simulator
+        id: tsan_simulator
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        timeout-minutes: 14
+        continue-on-error: true
+        uses: ./.github/actions/ios-phase
+        with:
+          phase: simulator
+          target: HaishinKitTSan
+          output: .build/haishinkit-tsan-iOS
+          tsan: 'true'
+
+      - name: TSan iOS Build
+        id: tsan_build_ios
+        if: ${{ !cancelled() && steps.tsan_simulator.outcome == 'success' }}
         timeout-minutes: 30
+        continue-on-error: true
+        uses: ./.github/actions/ios-phase
+        with:
+          phase: build
+          target: HaishinKitTSan
+          output: .build/haishinkit-tsan-iOS
+          tsan: 'true'
+
+      - name: TSan iOS Test
+        id: tsan_test
+        if: ${{ !cancelled() && steps.tsan_build_ios.outcome == 'success' }}
+        timeout-minutes: 16
+        continue-on-error: true
+        uses: ./.github/actions/ios-phase
+        with:
+          phase: test
+          target: HaishinKitTSan
+          output: .build/haishinkit-tsan-iOS
+          tsan: 'true'
+
+      - name: Finish TSan iOS tests
+        id: tsan_tests
+        if: ${{ !cancelled() && steps.tsan_simulator.outcome != 'skipped' }}
+        timeout-minutes: 42
+        uses: ./.github/actions/ios-suite
+        with:
+          tested: ${{ steps.tsan_test.outcome }}
+          target: HaishinKitTSan
+          output: .build/haishinkit-tsan-iOS
+          tsan: 'true'
+
+      - name: Thread Sanitizer on iOS
+        if: ${{ !cancelled() && steps.tsan_simulator.outcome != 'skipped' }}
+        timeout-minutes: 6
         uses: ./.github/actions/tsan
         with:
           platform: iOS

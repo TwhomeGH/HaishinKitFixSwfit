@@ -1,41 +1,36 @@
 # iOS 測試 Runner 啟動與故障處理
 
-RTMPHaishinKit 與 HaishinKit 的 iOS job 使用 `.github/scripts/run_ios_tests.py`，直接呼叫 xcodebuild，不經 fastlane。
+## 工作與階段
 
-## 流程
+Swift Tests 保留三個 Mac job。核心 Mac 先編譯 RTMP，再依序執行 macOS、RTMP iOS 和 HaishinKit iOS 測試。RTMP 套件測試失敗時，後一套仍可獨立檢查環境。RTC 在核心編譯成功後具備執行資格，TSan 需核心工作成功。Linux 驗證獨立執行。
 
-- 從 simctl JSON 選擇指定 iOS runtime（workflow 的 `env.IOS_TEST_RUNTIME` 固定為 27.0；手動執行腳本可用 `--runtime` 覆寫），並優先 iPhone 17／16／15／14／13／SE 等標準機型，最後才退到其他 iPhone（避免字典序或 Air 類非常規機型）。
-- 每次嘗試建立專用模擬器，日誌與 `destination.txt` 都記錄實際 **name、device type、runtime、UDID**；boot 最多等待 120 秒，bootstatus 最多等待 300 秒，逾時會對同一台模擬器再等一次。
-- 先通過 macOS 快速編譯 job，才啟動一般 macOS／iOS 測試。這是節省資源的關卡，不表示 macOS 編譯通過就代表 iOS 可編譯；前置 job 失敗或取消時後續顯示 skipped，不當作測試通過。
-- RTMPHaishinKit、HaishinKit 的 iOS job 保留串行，避免同機並行建立／開機拖垮 CoreSimulator。快速編譯成功時，RTMP 測試失敗仍允許 HaishinKit suite 收集獨立結果；workflow 取消則不啟動。TSan 僅在所有一般測試 job 成功後執行。job 內失敗摘要與產物上傳仍保留 `always()`。
-- 關閉 Xcode 平行測試，避免為單一 job 另建多組測試裝置。先以 build-for-testing 建置（最多 1500 秒），成功才執行 test-without-building（每次最多 660 秒）。
-- 重試沿用相同 DerivedData，不重新編譯。逾時保留日誌並終止該程序群。兩個 iOS job 上限為 65 分鐘，預留兩次測試、模擬器操作與 artifact 上傳時間。
-- 僅在明確出現 `The test runner hung before establishing connection.`，且沒有編譯錯誤、測試失敗或 issue 時重試一次。bootstatus 本身會在同一台模擬器重試一次；bootstatus 仍失敗、或建置成功後的測試逾時（exit 124），允許換一台新模擬器再試一次。建置逾時不重試。重試前都須確認服務查詢及專用裝置清理成功；服務查詢會重試兩次。
-- 每次完成先查詢裝置狀態，再只 shutdown／delete 該次建立的 UDID。查詢失敗或清理逾時即停止後續操作與重試，摘要保留 UDID 供 runner 維護；不重啟整個服務或清理其他 job 的裝置。
+四套 iOS 測試使用 `.github/scripts/run_ios_tests.py`。首次執行的各階段直接列於 Actions 頁面。每套測試沿用同一個 Runner、專用模擬器和 DerivedData。模擬器 runtime 取自 IOS_TEST_RUNTIME（27.0），找不到就失敗。TSan iOS 也使用這個版本，保留 OutgoingStreamTests 篩選和 Thread Sanitizer。
 
-## Artifact
+| 階段 | 主要工作 | 命令時限 | Step 上限（含上傳） |
+|---|---|---|---|
+| Simulator | 選擇可用 iPhone，建立、開機並等待就緒 | create 90 秒、boot 120 秒、bootstatus 300 秒 | 14 分鐘 |
+| Build | 確認專用 UDID 已開機，再 build-for-testing | 25 分鐘 | 30 分鐘 |
+| Test | 再次確認相同 UDID，再 test-without-building | 11 分鐘 | 16 分鐘 |
+| Finish | 清理專用模擬器、彙整結果，必要時重試 | shutdown、delete 各 60 秒 | 含一次重試最多 42 分鐘 |
 
-既有上傳步驟保存整個測試輸出目錄。各次資料在 `attempt-1`／`attempt-2`，包含 build.log、Build.xcresult、test.log
+Step 時限是保護上限。各 job 原有總時限仍優先適用。不要加總當作預期執行時間。手動執行完整流程可用 `python3 .github/scripts/run_ios_tests.py RTMPHaishinKitTests .build/manual-rtmp`，再次執行請用新的輸出目錄。分段執行依序傳入 `--phase simulator`、`build`、`test`、`cleanup`，共用相同 target 和輸出目錄。每次嘗試的 state.json 傳遞 UDID、建置路徑與退出碼，缺少前置成功紀錄時拒絕往下執行。
 
-Tests.xcresult（若 Xcode 有產生）、runtime／裝置清單、destination、boot 與清理紀錄。
+## 健康檢查與無進度偵測
 
-`ios-tests.log` 為最後一次嘗試的建置與測試結果（重試不重建，首次建置日誌保留於 attempt-1）；`attempts.md` 與 GitHub 摘要保留所有嘗試的退出碼。重試成功不刪除首次故障證據。
+- 每次 Simulator、Build、Test 開始前限時查詢 CoreSimulator，兩次各 20 秒，中間等待 3 秒。服務無回應、JSON 不可用或目標裝置未開機時停止該套後續工作。
+- xcodebuild 每 30 秒回報檔案增量、安靜秒數及最近進度。每約 60 秒記錄 CPU、磁碟、記憶體壓力、Swap、工具程序彙總與目標裝置狀態。無法取得的數值保持未知。RSS 加總可能重複計算共享頁面。
+- 連續 180 秒無新輸出先警告。連續 300 秒無輸出，且最近連續三次 simctl 不健康、樣本間隔至多 120 秒、末次距今至多 90 秒，才提早終止該命令程序群並回傳 124。這是疑似停滯，不能據此證實死鎖。只有沉默或單次探測逾時不會提早終止。
+- 原始退出碼由 Finish 判定。僅開機故障或明確的 XCTest 連線前卡住，且專用裝置清理成功時，允許建立新模擬器重試一次。已有成功建置便重用。編譯錯誤、斷言失敗、建置或測試逾時與預檢失敗均不重跑。只清理本次 UDID，不重啟整個服務。
 
-命令執行期間輸出寫入檔案，每 30 秒顯示日誌大小；完成後回放完整內容到 Actions console。階段開始會顯示命令用途與時間限制，失敗摘要包含 stage 與 exit code。
+## 取得證據
 
-摘要把 runner／環境失敗與編譯錯誤分開；未取得測試個案結果不再一律寫成 build failed。`ci-summary.md` 會納入 GitHub 摘要，失敗的 `failures.md` 也直接列出 `[Runner infrastructure]` 行，bootstatus／清理逾時不必再從 artifact 手動挖。
+每個階段結束即嘗試上傳 `<target>-<phase>-<run_attempt>-<attempt>`，含階段日誌、狀態、destination.txt、runner-health.log 和 watchdog.log（若已產生）。Test 先上傳，再清理。上傳失敗不覆蓋測試結果。若 Runner 中途失聯，僅已完成上傳的階段有保障。查不到 Test 產物不能直接判定測試斷言失敗。
+
+完整產物另保留 attempt-1、attempt-2、各階段 xcresult（若已產生）、最後一次 ios-tests.log、exit-code、attempts.md 與失敗摘要。重試時首次編譯日誌在 attempt-1。
 
 ## 驗證
 
-本機 Python 測試涵蓋 runtime 選取、啟動錯誤分類、禁止重試斷言失敗、兩次結果保留、重試不重建、建置逾時不啟動測試及專用裝置清理。macOS simctl／Xcode 的實際執行仍需 CI 驗收。
-
-## 開機故障證據
-
-各階段的 `.status.json` 保存退出碼、實際耗時與限制秒數。bootstatus 的 124 保留到最終結果，不改成泛用 1；失敗摘要包含 boot／bootstatus／devices-after 日誌尾段，零輸出也明確標示。
-
-runtime 固定只確保可重現，不保證 CoreSimulator 健康。找不到指定版本會失敗，需維護 runner 或明確修改設定，不自動退回 latest。
-
-尚需核對 runner 是否共用主機及同機並行負載；本次沒有宣稱已證實其為根因。此設定適用共用執行器的兩個 iOS job，既有 TSan job 的平台選擇尚待統一。
+執行 `python3 -B -m unittest discover -s .github/scripts -p 'test*.py'`。遠端驗收需確認真實 CoreSimulator 裝置、分段上傳、失敗回報與 TSan 篩選。
 
 ## 編譯錯誤摘要
 

@@ -1,0 +1,56 @@
+name: Finish iOS suite
+description: Preserve the first failure unless an eligible simulator retry succeeds
+inputs:
+  tested:
+    description: Outcome of the first test step
+    required: true
+  target:
+    description: XCTest target
+    required: true
+  output:
+    description: Dedicated results directory
+    required: true
+  tsan:
+    description: Restrict to OutgoingStreamTests under Thread Sanitizer
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Cleanup and collect first attempt
+      id: first
+      continue-on-error: true
+      uses: ./.github/actions/ios-phase
+      with:
+        target: ${{ inputs.target }}
+        output: ${{ inputs.output }}
+        tsan: ${{ inputs.tsan }}
+        phase: cleanup
+
+    - name: Check retry eligibility or propagate original failure
+      id: decide
+      if: ${{ !cancelled() && steps.first.outcome == 'failure' }}
+      shell: bash
+      env:
+        RESULTS: ${{ inputs.output }}
+      run: |
+        python3 - "$RESULTS/attempt-1/state.json" <<'PY'
+        import json, sys
+        from pathlib import Path
+        state = json.loads(Path(sys.argv[1]).read_text())
+        if not state.get("retry"):
+            sys.exit(state.get("exit") or 1)
+        print("::warning::Retrying once with a new simulator after successful cleanup")
+        PY
+
+    - name: Retry with a fresh simulator
+      if: ${{ !cancelled() && steps.decide.outcome == 'success' }}
+      uses: ./.github/actions/ios-attempt
+      with:
+        target: ${{ inputs.target }}
+        output: ${{ inputs.output }}
+        tsan: ${{ inputs.tsan }}
+
+    - name: Reject an incomplete or interrupted first attempt
+      if: ${{ !cancelled() && steps.first.outcome == 'success' && inputs.tested != 'success' }}
+      shell: bash
+      run: exit 1

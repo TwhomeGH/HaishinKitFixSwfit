@@ -1,5 +1,10 @@
 # HaishinKitFixSwfit — 改動說明
 
+## 2026.12.29 iOS 測試分段與失聯診斷（GMT+8）
+
+- 保留三個 macOS job，將 RTMP、HaishinKit、RTC 與 iOS TSan 分成 Simulator、Build、Test 及收尾。每段結束先保存診斷，使用同一台 Mac 與相同建置路徑。
+- 增加 CoreSimulator 預檢及無輸出監測，僅在持續沉默且連續健康檢查失敗時提前中止。測試逾時不再盲目重試。時限與驗收方式見 [iOS Runner 說明](Docs/CI_IOS_TEST_RUNNER.md)。
+
 ## 2026.12.29 音訊序列標頭與首幀診斷（GMT+8）
 
 - AAC／Opus 格式只在標頭成功入列後生效。失敗略過該筆壓縮音訊並於下一筆重試，不推進 RTMP 音訊時鐘。

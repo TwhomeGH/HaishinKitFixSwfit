@@ -7,22 +7,20 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Resolve destination
-      id: destination
+    - name: Prepare iOS sanitizer summary
+      if: ${{ always() && inputs.platform == 'iOS' }}
       shell: bash
       run: |
-        if [ "${{ inputs.platform }}" = "macOS" ]; then
-          echo "value=platform=macOS" >> "${GITHUB_OUTPUT}"
+        cd .build/haishinkit-tsan-iOS
+        cp ios-tests.log tsan-tests.log
+        if [[ "$(cat exit-code)" == 0 ]]; then
+          echo "- PASS: OutgoingStreamTests (iOS)" >> summary.md
         else
-          device_name="$(xcrun simctl list devices available | sed -n 's/^[[:space:]]*\(iPhone[^()]*\) (.*/\1/p' | head -n 1)"
-          if [ -z "${device_name}" ]; then
-            device_name="iPhone 17"
-          fi
-          echo "value=platform=iOS Simulator,name=${device_name},OS=latest" >> "${GITHUB_OUTPUT}"
+          echo "- FAIL: iOS Thread Sanitizer, see stage logs" >> failures.md
         fi
 
     - name: Run OutgoingStream tests under Thread Sanitizer
-      id: tsan
+      if: ${{ inputs.platform == 'macOS' }}
       shell: bash
       run: |
         set +e
@@ -33,7 +31,7 @@ runs:
         # 併發/鎖的正確性只在 TSan 下才驗得到；範圍限縮到 OutgoingStreamTests
         # 以免既有的無關 race 讓這個 job 恆紅。
         test_filter="HaishinKitTests/OutgoingStreamTests"
-        destination="${{ steps.destination.outputs.value }}"
+        destination="platform=macOS"
         status=0
         : > "${result_dir}/tsan-tests.log"
         : > "${result_dir}/summary.md"
