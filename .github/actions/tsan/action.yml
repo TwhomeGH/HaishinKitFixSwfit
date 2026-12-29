@@ -1,0 +1,154 @@
+name: OutgoingStream Thread Sanitizer
+description: Run one platform and deliver its test logs independently
+inputs:
+  platform:
+    description: macOS or iOS
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Resolve destination
+      id: destination
+      shell: bash
+      run: |
+        if [ "${{ inputs.platform }}" = "macOS" ]; then
+          echo "value=platform=macOS" >> "${GITHUB_OUTPUT}"
+        else
+          device_name="$(xcrun simctl list devices available | sed -n 's/^[[:space:]]*\(iPhone[^()]*\) (.*/\1/p' | head -n 1)"
+          if [ -z "${device_name}" ]; then
+            device_name="iPhone 17"
+          fi
+          echo "value=platform=iOS Simulator,name=${device_name},OS=latest" >> "${GITHUB_OUTPUT}"
+        fi
+
+    - name: Run OutgoingStream tests under Thread Sanitizer
+      id: tsan
+      shell: bash
+      run: |
+        set +e
+        platform="${{ inputs.platform }}"
+        result_dir=".build/haishinkit-tsan-${platform}"
+        mkdir -p "${result_dir}"
+        scheme="HaishinKit-Package"
+        # 併發/鎖的正確性只在 TSan 下才驗得到；範圍限縮到 OutgoingStreamTests
+        # 以免既有的無關 race 讓這個 job 恆紅。
+        test_filter="HaishinKitTests/OutgoingStreamTests"
+        destination="${{ steps.destination.outputs.value }}"
+        status=0
+        : > "${result_dir}/tsan-tests.log"
+        : > "${result_dir}/summary.md"
+        : > "${result_dir}/failures.md"
+        rm -rf "${result_dir}/HaishinKitTSan.xcresult"
+        echo "[info] Running ${test_filter} under Thread Sanitizer on ${destination}"
+        xcodebuild test \
+          -scheme "${scheme}" \
+          -clonedSourcePackagesDirPath .build/SourcePackages \
+          -destination "${destination}" \
+          -only-testing:"${test_filter}" \
+          -enableThreadSanitizer YES \
+          -resultBundlePath "${result_dir}/HaishinKitTSan.xcresult" \
+          2>&1 | tee "${result_dir}/tsan-tests.log"
+        status=${PIPESTATUS[0]}
+        # 防止 filter 打錯導致「0 個測試」卻 exit 0 的假綠燈。
+        if ! grep -q "OutgoingStreamTests" "${result_dir}/tsan-tests.log"; then
+          echo "[error] no OutgoingStreamTests were executed (filter typo?)"
+          echo "- FAIL: filter matched no tests" >> "${result_dir}/failures.md"
+          status=1
+        fi
+        if [ "${status}" -eq 0 ]; then
+          echo "[pass] Thread Sanitizer reported no data races (${platform})"
+          echo "- PASS: OutgoingStreamTests under Thread Sanitizer (${platform})" >> "${result_dir}/summary.md"
+        else
+          echo "[error] Thread Sanitizer reported issues or the build failed (${platform})"
+          {
+            echo "- FAIL: OutgoingStreamTests under Thread Sanitizer (${platform}), exit code \`${status}\`"
+            echo
+            echo "#### Diagnostics"
+            grep -n -E "WARNING: ThreadSanitizer|SUMMARY: ThreadSanitizer|data race|^error:|^/.+:[0-9]+:[0-9]+: error:" "${result_dir}/tsan-tests.log" | head -n 120 || true
+          } >> "${result_dir}/failures.md"
+        fi
+        echo "${status}" > "${result_dir}/exit-code"
+
+    - name: Summarize errors and warnings
+      if: always()
+      shell: bash
+      run: |
+        python3 .github/scripts/ci_test_summary.py ".build/haishinkit-tsan-${{ inputs.platform }}/tsan-tests.log" \
+          --markdown ".build/haishinkit-tsan-${{ inputs.platform }}/ci-summary.md" --github-summary || true
+
+    - name: Summarize Thread Sanitizer results
+      if: always()
+      shell: bash
+      run: |
+        platform="${{ inputs.platform }}"
+        result_dir=".build/haishinkit-tsan-${platform}"
+        status="$(cat "${result_dir}/exit-code" 2>/dev/null || echo 1)"
+        {
+          echo "### HaishinKit Thread Sanitizer (${platform})"
+          echo
+          if [ -s "${result_dir}/summary.md" ]; then
+            cat "${result_dir}/summary.md"
+          fi
+          if [ -s "${result_dir}/failures.md" ]; then
+            echo
+            echo "### Thread Sanitizer findings"
+            cat "${result_dir}/failures.md"
+          fi
+          echo
+          echo "- Final exit code: \`${status}\`"
+          echo
+          echo "<details><summary>Last 200 log lines</summary>"
+          echo
+          echo '```text'
+          tail -n 200 "${result_dir}/tsan-tests.log"
+          echo '```'
+          echo
+          echo "</details>"
+        } >> "${GITHUB_STEP_SUMMARY}"
+        exit "${status}"
+
+    # 上傳失敗不重跑測試；保留 outcome，交由重試與最後摘要決定產物交付結果。
+    - name: Upload Thread Sanitizer log
+      id: tsan_upload
+      if: ${{ !cancelled() }}
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: haishinkit-tsan-logs-${{ inputs.platform }}
+        path: .build/haishinkit-tsan-${{ inputs.platform }}
+        if-no-files-found: error
+
+    - name: Wait before artifact retry
+      if: ${{ !cancelled() && steps.tsan_upload.outcome == 'failure' }}
+      shell: bash
+      run: sleep 15
+
+    # 使用獨立名稱，避免上次已建立產物但回應遺失時發生衝突。
+    - name: Retry Thread Sanitizer log upload
+      id: tsan_upload_retry
+      if: ${{ !cancelled() && steps.tsan_upload.outcome == 'failure' }}
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: haishinkit-tsan-logs-${{ inputs.platform }}-retry
+        path: .build/haishinkit-tsan-${{ inputs.platform }}
+        if-no-files-found: error
+
+    - name: Report Thread Sanitizer artifact delivery
+      if: ${{ !cancelled() }}
+      shell: bash
+      env:
+        FIRST_UPLOAD: ${{ steps.tsan_upload.outcome }}
+        RETRY_UPLOAD: ${{ steps.tsan_upload_retry.outcome }}
+      run: |
+        echo '### TSan 測試產物交付' >> "${GITHUB_STEP_SUMMARY}"
+        if [ "${FIRST_UPLOAD}" = success ]; then
+          echo '- 產物上傳成功。測試結果見上方摘要。' >> "${GITHUB_STEP_SUMMARY}"
+        elif [ "${RETRY_UPLOAD}" = success ]; then
+          echo '- 首次上傳失敗，重試成功；請下載名稱含 retry 的產物。' >> "${GITHUB_STEP_SUMMARY}"
+          echo '::warning title=Artifact upload recovered::首次產物上傳失敗，重試已成功；未重新執行測試。'
+        else
+          echo '- 產物上傳兩次失敗；這是交付失敗，測試結果請看上方摘要。請檢查上傳步驟的網路／DNS 或服務錯誤。' >> "${GITHUB_STEP_SUMMARY}"
+          echo '::error title=Artifact delivery failed::測試產物上傳失敗；不代表 TSan 測試失敗，請分別查看測試與上傳紀錄。'
+          exit 1
+        fi

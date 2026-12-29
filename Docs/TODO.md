@@ -15,8 +15,8 @@
 
 - 本輪八個 job 全綠：Foundation harness、RTMP macOS／iOS、RTC、HaishinKit macOS／iOS、TSan macOS／iOS。
 - `netrc`、`swift build` 每次 10 分鐘上限＋重試仍保留；未來若在編譯前出現 SwiftPM dependency download／clone 失敗，job 會標 `INFRA-BLOCKED` 並保持紅燈，不把 infra 失敗顯示成綠燈。
-- 下載順序已改為一個 Apple job 先跑：`macos-build` 先解析依賴並把 `.build/artifacts`／`.build/repositories` 與 SwiftPM 全域快取 `~/Library/Caches/org.swift.swiftpm` 存入快取；`rtc-tests`、`rtmp-tests`、HaishinKit jobs 都 `needs` 它並還原同一份快取，避免每個 job 各自重抓約 101 MB，也避免 RTMP 與 RTC 同時下載。快取 key 升為 `swiftpm-v2-*`，避免舊的 94 MB 快取（缺全域下載快取）被誤用。
-- 若 `macos-build` 本身在下載階段失敗，後續 Apple jobs 會被跳過；這是刻意的單一下載點，失敗時重試 `macos-build`，不要讓每個 job 各自碰運氣。
+- 2026-12-28 待遠端驗收：三個 Apple job。確認核心工作依序完成 RTMP 編譯、macOS 測試與兩套 iOS 測試，並在成功時保存 SwiftPM 快取。確認 RTC 在編譯成功後即使核心測試失敗仍可執行，TSan 僅在核心全綠後執行，兩平台有各自的產物。
+- 比較整併前後的排隊、總耗時與快取命中。核心工作失敗時可能沒有新快取可還原。檢查分支保護是否仍要求舊 job 名稱。
 - RTC 空 SDP 修正（`95defc1b`）已由 run `45310825713` 的 `rtc-tests` 成功驗證；`RTCPeerConnection` 不再回傳空 SDP。
 - 其他 job（Foundation harness、RTMP macOS／iOS、HaishinKit macOS／iOS／TSan）不受此項影響；A1–A6 不因 RTC infra 失敗而停等。
 

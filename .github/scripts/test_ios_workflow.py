@@ -20,6 +20,19 @@ def steps(name):
 
 
 class IOSWorkflowTests(unittest.TestCase):
+    def test_runner_allocation_and_failure_isolation(self):
+        self.assertEqual(WORKFLOW.count("runs-on: xcode-27"), 3)
+        self.assertNotIn("strategy:", WORKFLOW)
+        self.assertEqual(WORKFLOW.count("needs: core-tests"), 2)
+        self.assertIn("needs.core-tests.outputs.compiled == 'success'", WORKFLOW)
+        for name in ("RTMP", "HaishinKit"):
+            self.assertIn("!cancelled() && steps.scripts.outcome == 'success'", steps(name)[0])
+        for platform in ("macOS", "iOS"):
+            step = WORKFLOW.split("Thread Sanitizer on " + platform + "\n", 1)[1].split("      - name:", 1)[0]
+            self.assertIn("!cancelled() && steps.ready.outcome == 'success'", step)
+            self.assertIn("uses: ./.github/actions/tsan", step)
+            self.assertIn("platform: " + platform, step)
+
     def test_diagnostics_are_bounded_and_do_not_decide_test_success(self):
         for name in SUITES:
             run, save, *reports = steps(name)

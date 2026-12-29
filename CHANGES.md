@@ -1,5 +1,9 @@
 # HaishinKitFixSwfit — 改動說明
 
+## 2026.12.28 整併 Swift Tests 的 macOS 工作（GMT+8）
+
+- 七次 Mac 分配減為三次。核心工作共用建置環境，RTC 獨立執行，TSan 透過共用 action 依序測 macOS 與 iOS。保留 Linux 驗證、iOS 即時日誌及分平台產物重試。RTC 需等待整個核心工作結束，遠端耗時與 Apple 測試仍待驗收。
+
 ## 2026.12.16 音訊大 gap rebase 丟棄舊片段；keyframe frame count 不再由 expectedFrameRate 換算（GMT+8）
 
 - `AudioRingBuffer` 的大 PTS gap rebase 原本只把 `sampleTime` 移到新 PTS、保留 gap 前 buffered samples；連續 rebase 會把舊片段黏到新片段前重播，造成背景停頓後音訊持續斷續／破損。現在 rebase 會清掉舊 `storedSamples`／`skip`，從新 PTS 乾淨重建；`GapEvent.droppedSamples` 計入被丟棄的 pre-gap 樣本。
