@@ -1014,15 +1014,7 @@ public actor RTMPConnection: HaishinKit.NetworkConnection {
         stopKeepAlive()
         uri = nil
         for stream in streams {
-            // publishing 一律用 deleteStream（保留 lastPublishName 供重連 resumePublishing）。
-            // stream.close() 會清掉 lastPublishName，導致重連後無法自動 republish。
-            // 傳遞 socket 的 recv error，讓 stream 拋出 connectionLost(底層錯誤) 而非 .invalidState。
-            switch await stream.readyState {
-            case .publishing:
-                await stream.deleteStream(underlyingError: socket?.lastRecvError)
-            default:
-                _ = try? await stream.close()
-            }
+            await stream.closeForTransport(underlyingError: socket?.lastRecvError)
         }
         log(.info, "Close step: streams closed", always: true)
         // 作廢輸出 epoch：finish 佇列，讓 consumer 的 for-await 迴圈能排空後退出。

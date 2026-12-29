@@ -33,6 +33,7 @@ final class VideoCodec {
     private var presentationTimeStamp: CMTime = .zero
     /// 是否已有影格通過 useFrame；用來區分「首筆」與真正的 PTS 倒退。
     private var hasAcceptedFrame = false
+    private var startupAudit = VideoStartupAudit()
     private(set) var isRunning = false
     private(set) var inputFormat: CMFormatDescription? {
         didSet {
@@ -196,6 +197,7 @@ final class VideoCodec {
             return
         }
         if sampleBuffer.formatDescription?.isCompressed == false {
+            auditStartup(.input, sampleBuffer)
             updateMeasuredFrameRate(sampleBuffer.presentationTimeStamp)
             refreshPendingFrameCount()
         }
@@ -227,6 +229,7 @@ final class VideoCodec {
                 try session.convert(sampleBuffer, forceKeyFrame: false, continuation: continuation, outputState: encoderOutputState)
             } else {
                 if let reason = useFrame(sampleBuffer.presentationTimeStamp) {
+                    auditStartup(.filtered, sampleBuffer, reason: reason.rawValue)
                     diagnostics.recordFiltered(
                         reason: reason,
                         presentationTime: sampleBuffer.presentationTimeStamp.seconds,
@@ -242,7 +245,10 @@ final class VideoCodec {
                     if dropped {
                         // VT 同步回報 frameDropped：同樣視為 GOP 斷點，回到等 keyframe。
                         encoderOutputState.dropped()
+                        auditStartup(.dropped, sampleBuffer, reason: "vtSynchronousDrop")
                         logger.debug("VideoCodec frame dropped by VT", sampleBuffer.presentationTimeStamp)
+                    } else {
+                        auditStartup(.accepted, sampleBuffer)
                     }
                     updateAdaptiveDropRatio()
                     presentationTimeStamp = sampleBuffer.presentationTimeStamp
@@ -293,6 +299,14 @@ final class VideoCodec {
         }
     }
 
+    private func auditStartup(_ event: VideoStartupAudit.Event, _ sample: CMSampleBuffer, reason: String? = nil) {
+        guard let onLog else { return }
+        if let detail = startupAudit.record(event, pts: sample.presentationTimeStamp.seconds,
+                                            start: startedAt.seconds, reason: reason) {
+            onLog(detail)
+        }
+    }
+
     /// - Returns: nil 代表接受；否則是被過濾的原因，供診斷記錄。
     private func useFrame(_ presentationTimeStamp: CMTime) -> VideoFrameFilterReason? {
         guard startedAt <= presentationTimeStamp else {
@@ -338,7 +352,8 @@ extension VideoCodec: Runner {
         startedAt = passthrough ? .zero : CMClockGetTime(CMClockGetHostTimeClock())
         hasAcceptedFrame = false
         isRunning = true
-        onLog?("VideoSession event=start")
+        startupAudit = .init()
+        onLog?("VideoSession event=start startPTS=\(startedAt.seconds) passthrough=\(passthrough)")
     }
 
     func stopRunning() {

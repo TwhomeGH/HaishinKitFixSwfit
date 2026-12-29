@@ -2,6 +2,15 @@
 
 將每個診斷值對回實際的處理階段。
 
+## 首次發布與首幀
+
+從 RTMPConnection 的 onLog 取得 PublishStartup 與 VideoCodec 事件。以同一串流的 `generation` 分組，按 `uptime`（系統啟動後秒數）排序，非同步日誌可能晚到。一般發布從 `PublishConfirmed` 開始，管線重啟則是 `PipelineRestart`。
+
+- `VideoSession event=start` 記錄啟動基準。比較 `FirstVideoInput`、`FirstVideoFiltered` 與 `FirstVideoAccepted` 的 `ptsMinusStartMs`。負值表示影格時間早於啟動基準。僅在時間基準相同時可直接比較。
+- `FirstVideoDropped` 表示 VideoToolbox 同步回報丟幀。`FirstVideoAccepted` 表示提交時未同步丟棄，實際編碼結果另看 `First encoded video`。
+- `VideoHeaderQueued` 應先於 `FirstKeyframeQueued`。`AudioHeaderFailed` 以 build 或 enqueue 區分原因，持續失敗時每 256 次再報。成功後看 `AudioHeaderQueued` 的重試數與 `FirstAudioQueued`。同一條連線重啟 Codec 時，相同音訊格式可沿用已送出的設定。
+- Queued 只表示串流佇列接收。Socket 傳送完成需另查 `Socket first media send completed`，接收端解碼仍須另外驗證。
+
 ## 取得入口
 
 使用 RTMPHaishinKit 時，呼叫串流的 `videoPipelineSnapshot()`；它是 `nonisolated` 同步方法，不必等待

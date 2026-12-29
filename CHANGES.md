@@ -1,5 +1,17 @@
 # HaishinKitFixSwfit — 改動說明
 
+## 2026.12.29 音訊序列標頭與首幀診斷（GMT+8）
+
+- AAC／Opus 格式只在標頭成功入列後生效。失敗略過該筆壓縮音訊並於下一筆重試，不推進 RTMP 音訊時鐘。
+- 在啟動編碼器前安裝日誌回呼，記錄首筆輸入、過濾、同步丟棄、編碼提交及影音封包入列。新增跨平台啟動驗證與 Apple AAC-LC 標頭測試。
+
+## 2026.12.29 RTMP 首次發布失敗回復（GMT+8）
+
+- 等待伺服器確認期間使用 `.publish`，收到 `NetStream.Publish.Start` 才切換為 `.publishing`、啟動影音 Codec 並保存續播目標。依賴 readyState 的呼叫端應等候確認後再送入媒體。
+- 發布拒絕、逾時或取消後撤銷等待、輸出佇列和舊 stream ID。連線仍有效時嘗試送出 deleteStream，不另等 Unpublish.Success。斷線保留已成功的續播目標，使用者停止等待中的發布則清除。
+- 取消建立串流時釋放本地資源，遲到的 stream ID 僅對原連線送出刪除命令。影音重建會先核對發布世代，再同步停止與重建兩個 Codec。傳輸重置時清除舊回覆與已提交的音訊標頭。
+- RTMPStreamPublishTests 共九項。早期六例曾以抽取邏輯和替代網路、Codec 模擬。完整 Apple 測試與重建競態待驗。
+
 ## 2026.12.28 整併 Swift Tests 的 macOS 工作（GMT+8）
 
 - 七次 Mac 分配減為三次。核心工作共用建置環境，RTC 獨立執行，TSan 透過共用 action 依序測 macOS 與 iOS。保留 Linux 驗證、iOS 即時日誌及分平台產物重試。RTC 需等待整個核心工作結束，遠端耗時與 Apple 測試仍待驗收。

@@ -5,6 +5,34 @@ import Testing
 
 /// 用合成壓縮樣本驗證觀測契約，不啟動網路或硬體編碼器。
 struct RTMPEncodingDiagnosticsTests {
+    @Test func aacHeaderMustEnterQueueBeforeFormatIsCommitted() throws {
+        var description = AudioStreamBasicDescription(mSampleRate: 48000, mFormatID: kAudioFormatMPEG4AAC,
+            mFormatFlags: UInt32(MPEG4ObjectID.AAC_LC.rawValue), mBytesPerPacket: 0, mFramesPerPacket: 1024,
+            mBytesPerFrame: 0, mChannelsPerFrame: 2, mBitsPerChannel: 0, mReserved: 0)
+        let format = try #require(AVAudioFormat(streamDescription: &description))
+        var gate = AudioSequenceHeaderGate<AVAudioFormat>()
+        var packets: [RTMPAudioMessage] = []
+        func submit(_ description: CMFormatDescription?, open: Bool) -> AudioSequenceHeaderGate<AVAudioFormat>.Result {
+            gate.prepare(format) { first in
+                RTMPAudioMessage(streamId: 1, timestamp: first ? 750 : 0, formatDescription: description)
+            } enqueue: { message, _ in
+                guard open else { return false }
+                packets.append(message)
+                return true
+            }
+        }
+        #expect(submit(nil, open: true) == .failed(build: true, attempts: 1))
+        #expect(submit(format.formatDescription, open: false) == .failed(build: false, attempts: 2))
+        #expect(packets.isEmpty)
+        #expect(submit(format.formatDescription, open: true) == .queued(first: true, retries: 2))
+        #expect(submit(format.formatDescription, open: true) == .unchanged)
+        #expect(packets.count == 1)
+        let header = try #require(packets.first)
+        #expect(header.timestamp == 750)
+        // FLV AAC sequence header + AAC-LC, 48 kHz, stereo AudioSpecificConfig.
+        #expect(header.payload == Data([0xAF, 0x00, 0x11, 0x90]))
+    }
+
     @Test func audioFormatAndOutputTimesAreIndependent() throws {
         var tracker = RTMPEncodingTracker()
         tracker.reset(generation: 7)

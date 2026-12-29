@@ -38,6 +38,11 @@ HARNESSES: dict[str, list[str]] = {
         "HaishinKit/Sources/Util/SourceTimeAudit.swift",
         ".cortexkit/verify-source-time-interval.swift",
     ],
+    "publish-startup": [
+        "RTMPHaishinKit/Sources/RTMP/AudioSequenceHeaderGate.swift",
+        "HaishinKit/Sources/Codec/VideoStartupAudit.swift",
+        ".cortexkit/verify-publish-startup.swift",
+    ],
     "video-frame-filter": [
         "HaishinKit/Sources/Util/VideoFrameFilterState.swift",
         ".cortexkit/verify-video-frame-filter.swift",
